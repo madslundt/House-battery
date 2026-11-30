@@ -26,6 +26,7 @@ class QualifiedMeasurement:
         self.qualified = qualified
         self.source = None
         self.samples = []
+        self.recent_rejections = []
 
     def configure(self, source):
         if self.source is not None and self.source != source:
@@ -201,7 +202,7 @@ def test_paused_or_exporting_operation_is_not_efficiency_evidence(blocked):
         coord.runtime.pending_safe = blocked == "safe_stop"
         coord.runtime.export_safety_fault_latched = blocked == "export_latch"
         coord._float = lambda key, default=None: -100 if blocked == "export_now" else 0
-        assert not coord._efficiency_healthy(datetime.now(UTC))
+        assert coord._efficiency_health_problem(True, [], None, "charging") is not None
 
     asyncio.run(scenario())
 
@@ -292,3 +293,66 @@ def test_direct_meter_without_delivery_corroboration_explains_the_missing_input(
         assert status["battery_sizing"]["reason"] == summary["reason"]
 
     asyncio.run(scenario())
+
+
+def test_real_coordinator_distinguishes_dropouts_spikes_and_safety_faults():
+    from dataclasses import replace
+    from house_battery.local_tcp import LocalProtocolError
+
+    async def scenario():
+        coord, client, hass, _ = await coordinator(override="grid")
+        coord.entry.options[CONF_EFFICIENCY_GRID_POWER] = "sensor.phase"
+        hass.states.async_set("sensor.phase", "320", {"unit_of_measurement": "W"})
+        hass.states.async_set("switch.grid_input", "on")
+        measurement = QualifiedMeasurement(qualified=False)
+        coord.runtime.measured_efficiency = measurement
+        original = client.async_snapshot
+
+        async def spike():
+            return replace(await original(), charge_power_w=0, discharge_power_w=73)
+        client.async_snapshot = spike
+        await coord._async_update_data()
+        values = measurement.samples[-1][1]
+        assert values["activity"] == "grid_connected_output"
+        assert values["ac_limit_w"] == 1200
+        assert values["relay_changed_at"] == hass.states.get("switch.grid_input").last_changed
+        assert values["health_problem"] is None
+
+        async def dropout():
+            raise LocalProtocolError("temporary network failure")
+        client.async_snapshot = dropout
+        status = await coord._async_update_data()
+        values = measurement.samples[-1][1]
+        assert status["system_state"] == "RECOVERING"
+        assert values["activity"] == "telemetry_dropout"
+        assert values["health_problem"] is None
+        assert values["ac_limit_w"] is None
+
+        hass.states.async_set("binary_sensor.grid", "off")
+        await coord._async_update_data()
+        assert "grid is offline" in measurement.samples[-1][1]["health_problem"]
+    asyncio.run(scenario())
+
+
+def test_sensor_shows_historical_rejection_while_a_new_cycle_is_in_progress():
+    async def scenario():
+        coord, _, _, _ = await coordinator()
+        trace = Trace()
+        trace.cycle(unrelated_after_w=350)
+        trace.idle(20)
+        coord.async_set_updated_data({"measured_round_trip_efficiency": trace.model.summary(trace.now)})
+        attributes = FbpMeasuredRoundTripEfficiencySensor(coord).extra_state_attributes
+        assert attributes["collection_phase"] == "matching_soc"
+        assert "charge baseline uncertain" in attributes["last_rejection_reason"]
+        assert attributes["last_rejection_at"] == attributes["recent_rejections"][-1]["at"]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("entries", "expected"), [
+    (None, None), ([], None), ([{"OffGridLoadPower": 250}, None], None),
+    ([{"OffGridLoadPower": 250}, {"OffGridLoadPower": 120}], 2400),
+])
+def test_ac_bound_requires_a_complete_inventory_of_inverters(entries, expected):
+    from house_battery.local_tcp import FbpLocalSnapshot
+    snapshot = FbpLocalSnapshot(50, 250, 1300, 1000, 0, {"Storage_list": entries})
+    assert snapshot.ac_measurement_limit_w == expected

@@ -1075,6 +1075,8 @@ class FbpMeasuredRoundTripEfficiencySensor(Fbp1200Entity, SensorEntity):
         summary = self.coordinator.data.get("measured_round_trip_efficiency", {})
         if not isinstance(summary, dict):
             summary = {}
+        rejections = summary.get("recent_rejections", [])
+        latest = rejections[-1] if rejections else {}
         return {
             "status": summary.get("status", "unavailable"),
             "configured_fallback_efficiency_pct": summary.get(
@@ -1093,6 +1095,9 @@ class FbpMeasuredRoundTripEfficiencySensor(Fbp1200Entity, SensorEntity):
             "collection_phase": summary.get("collection_phase"),
             "cycle_start_soc": summary.get("cycle_start_soc"),
             "last_window_event": summary.get("last_window_event"),
+            "last_rejection_reason": latest.get("reason"),
+            "last_rejection_at": latest.get("at"),
+            "recent_rejections": rejections,
             "matched_soc_periods": summary.get("sample_count", 0),
             "planning_efficiency_pct": summary.get("effective_planning_efficiency_pct"),
             "planning_efficiency_source": summary.get("planning_efficiency_source"),

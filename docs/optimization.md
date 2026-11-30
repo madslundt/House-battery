@@ -129,8 +129,16 @@ the configured **Minimum required profit**; the number itself is never rewritten
 Efficiency learning combines a true active-power grid meter, connected load,
 battery activity and matching starting/ending SOC. Charging energy is estimated
 after subtracting the load and a bracketed idle baseline; only confirmed
-battery-served load contributes delivered energy. Missing readings, unstable
-baselines and implausible cycles are rejected. A whole-home active-power meter
+battery-served load contributes delivered energy. For a direct-local FBP1200 with a grid isolation relay, a brief telemetry loss
+or up to 100 W of unconfirmed grid-connected output can leave the cycle usable.
+The learner excludes the entire interval between trustworthy readings, up to 180 seconds.
+Battery activity must match on both sides, SOC must be plausible, and the relay
+must retain its position throughout. Idle baselines require fresh, continuous readings.
+The total omitted energy is bounded using the inverter's rated AC power per unit.
+Together with idle-baseline uncertainty, the possible efficiency must stay within
+five percentage points of the measured value and within the existing 50–98% range.
+The three qualifying cycles must also agree within eight points across their ranges.
+Longer gaps, export, safety faults and unverified measurement bounds reject the cycle. A whole-home active-power meter
 is valid when its background load is sufficiently stable; a correctly scoped
 phase reading is another option. Apparent-power smart-plug readings are unsuitable.
 There is no fixed efficiency target: the configured fallback applies until the

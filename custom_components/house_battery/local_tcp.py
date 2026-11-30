@@ -88,6 +88,15 @@ class FbpLocalSnapshot:
     raw: dict[str, Any]
 
     @property
+    def ac_measurement_limit_w(self) -> float | None:
+        """Maximum AC energy flow per second across the reported FBP1200 units."""
+        units = _storage_entries(self.raw)
+        if not units or any(unit is None for unit in units):
+            return None
+        # FOSSiBOT rates each inverter for 1200 W AC input and backup output.
+        return 1200.0 * len(units)
+
+    @property
     def raw_reported_charge_power_w(self) -> float:
         """Raw device-reported charge power (diagnostic only)."""
         return self.charge_power_w

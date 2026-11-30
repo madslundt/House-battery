@@ -1216,7 +1216,11 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             # or an independent balanced flow corroborating full supply.
             relay = self._state(CONF_GRID_ISOLATION_SWITCH)
             if relay is not None:
-                return "discharging" if relay.state == "off" else "unknown"
+                if relay.state == "off":
+                    return "discharging"
+                if relay.state == "on" and discharge_w <= 100:
+                    return "grid_connected_output"
+                return "unknown"
             flow = self.power_flow
             if flow is None or not flow.flow_available:
                 return "unknown"
@@ -1244,12 +1248,25 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             return self._efficiency_value(CONF_LOAD_POWER, now, "W")
         return self._load_power()
 
-    def _efficiency_healthy(self, now: datetime) -> bool:
-        """Do not learn through safe stops or independently measured exports."""
-        if self.runtime.pending_safe or self.runtime.export_safety_fault_latched:
-            return False
+    def _efficiency_health_problem(
+        self, grid_available: bool | None, problems: list[str], local_problem: str | None, activity: str,
+    ) -> str | None:
+        if self.runtime.pending_safe:
+            return "A safe stop is pending"
+        if self.runtime.export_safety_fault_latched:
+            return "Grid export safety fault is active"
         grid = self._float(CONF_GRID_IMPORT_POWER)
-        return grid is None or grid >= -FLOW_NOISE_FLOOR_W
+        if grid is not None and grid < -FLOW_NOISE_FLOOR_W:
+            return "Grid power meter reports export"
+        if grid_available is not True:
+            return "Grid availability is unknown or the grid is offline"
+        if local_problem and activity != "telemetry_dropout":
+            if local_problem.startswith("battery local TCP unavailable"):
+                return "Local battery connection is unavailable"
+            return local_problem
+        if problems:
+            return problems[0]
+        return None
 
     def _partial_charge_targets(self) -> tuple[int, ...] | None:
         """Only plan ceilings supported by the bound native number control."""
@@ -1574,6 +1591,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_update_data_locked(self, *, retry_market: bool = True) -> dict[str, Any]:
         now = datetime.now(UTC)
         self._economic_plan_reused = False
+        prior_rejections = self.runtime.measured_efficiency.recent_rejections
         self.runtime.prune(now)
         local_problem: str | None = None
         local_tcp_recovery_remaining: timedelta | None = None
@@ -1698,28 +1716,28 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             price,
         )
         # Efficiency learning has its own real-power source and quality gates.
-        # Missing optional measurement inputs invalidate its window without
-        # becoming a control/safety failure for an otherwise healthy battery.
+        # Measurement interruptions have their own quality checks, independent of control.
         # TCP reads await I/O: a meter report arriving meanwhile is newer than
         # the planning timestamp, but is the freshest valid observation.
         measurement_now = datetime.now(UTC)
         self.runtime.measured_efficiency.configure(self._efficiency_source())
         efficiency_should_save = False
         if self.config.get(CONF_EFFICIENCY_GRID_POWER) and self._delivery_confirmation_configured:
+            relay = self._state(CONF_GRID_ISOLATION_SWITCH)
+            activity = self._efficiency_activity(actual_charge_power, actual_discharge_power)
+            if local_tcp_recovering and self._local_snapshot is None:
+                activity = "telemetry_dropout"
             efficiency_should_save = self.runtime.measured_efficiency.observe(
                 measurement_now,
                 soc=soc if self.is_direct_local else self._efficiency_value(CONF_SOC, measurement_now),
                 grid_power_w=self._efficiency_grid_power(measurement_now),
                 load_power_w=self._efficiency_load(measurement_now),
-                activity=self._efficiency_activity(
-                    actual_charge_power, actual_discharge_power
-                ),
+                activity=activity,
+                relay_state=relay.state if relay is not None else None,
+                relay_changed_at=relay.last_changed if relay is not None else None,
+                ac_limit_w=self._local_snapshot.ac_measurement_limit_w if self._local_snapshot else None,
                 reported_charge_power_w=actual_charge_power,
-                healthy=(
-                    not problems and not local_problem and not local_tcp_recovering
-                    and grid_available is True
-                    and self._efficiency_healthy(measurement_now)
-                ),
+                health_problem=self._efficiency_health_problem(grid_available, problems, local_problem, activity),
                 capacity_kwh=self.runtime.settings["capacity_kwh"],
                 delivery_topology=(
                     "mains_isolated" if self.is_direct_local
@@ -2253,6 +2271,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             or self._daily_plan_dirty
             or actual_history_should_save
             or efficiency_should_save
+            or self.runtime.measured_efficiency.recent_rejections is not prior_rejections
             or self._adaptation_dirty
             or sizing_should_save
             or planning_evidence_changed

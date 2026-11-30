@@ -2,6 +2,7 @@
 
 import json
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
@@ -14,24 +15,35 @@ from house_battery.efficiency import MatchedSocEfficiency
 
 
 class Trace:
-    def __init__(self, model: MatchedSocEfficiency | None = None) -> None:
+    def __init__(
+        self, model: MatchedSocEfficiency | None = None, edit_sample: Callable | None = None,
+    ) -> None:
         self.model = model or MatchedSocEfficiency()
         self.model.configure("phase-l1:backup-load:soc:v1")
         self.now = datetime(2026, 10, 1, tzinfo=UTC)
+        self.relay_state = None
+        self.edit_sample = edit_sample
 
     def sample(
-        self, activity: str, soc: float, *, seconds: float = 60,
+        self, activity: str, soc: float | None, *, seconds: float = 60,
         charge_w: float = 0, unrelated_w: float = 50, load_w: float = 250,
         healthy: bool = True, reported_charge_w: float | None = None,
     ) -> None:
         self.now += timedelta(seconds=seconds)
         grid_w = unrelated_w + (load_w + 14 if activity != "discharging" else 0)
-        self.model.observe(
-            self.now, soc=soc, grid_power_w=grid_w + charge_w,
+        relay = "off" if activity == "discharging" else "on"
+        if self.relay_state != relay:
+            self.relay_state = relay
+            self.relay_changed_at = self.now
+        sample = dict(
+            soc=soc, grid_power_w=grid_w + charge_w, ac_limit_w=1200,
             load_power_w=load_w, activity=activity, healthy=healthy,
-            reported_charge_power_w=reported_charge_w,
-            delivery_topology="mains_isolated",
+            relay_state=relay, relay_changed_at=self.relay_changed_at,
+            reported_charge_power_w=reported_charge_w, delivery_topology="mains_isolated",
         )
+        if self.edit_sample:
+            self.edit_sample(sample)
+        self.model.observe(self.now, **sample)
 
     def idle(self, soc: float, minutes: int = 15, unrelated_w: float = 50) -> None:
         for _ in range(minutes):
@@ -165,6 +177,7 @@ def test_restart_retains_completed_windows_but_discards_offline_energy() -> None
         trace.sample("discharging", 80 - (index + 1) / 3)
     trace.idle(20)
     assert trace.model.summary(trace.now)["sample_count"] == 1
+    assert "restarted" in trace.model.recent_rejections[-1]["reason"]
 
 
 def test_source_changes_and_old_evidence_restore_the_fallback() -> None:
@@ -338,3 +351,188 @@ def test_settled_idle_baseline_recovers_after_an_earlier_household_load():
     assert "stable idle" in result["reason"]
     assert "prevent measurement" in result["last_window_event"]
     assert result["sample_count"] == 0
+
+
+def _interrupted_charge(sample, activity):
+    if sample["activity"] == "charging" and sample["soc"] == 50:
+        if activity == "telemetry_dropout":
+            sample.update(activity=activity, soc=None, load_power_w=None, reported_charge_power_w=None, ac_limit_w=None)
+        elif activity == "grid_connected_output":
+            sample.update(activity=activity, reported_charge_power_w=0, grid_power_w=290)
+        else:
+            sample["grid_power_w"] = None
+
+
+@pytest.mark.parametrize("bad_activity", ["telemetry_dropout", "grid_connected_output", "missing_meter"])
+def test_isolated_interruption_keeps_cycle_without_crediting_unmeasured_energy(bad_activity):
+    trace = Trace(edit_sample=lambda sample: _interrupted_charge(sample, bad_activity))
+    trace.cycle()
+    result = trace.model.summary(trace.now)
+    assert result["sample_count"] == 1
+    window = result["accepted_windows"][0]
+    assert window["charge_kwh"] == pytest.approx(58 / 60)
+    assert window["discharge_kwh"] == pytest.approx(.75)
+    assert window["interruption"]["max_unmeasured_kwh"] == pytest.approx(.04)
+    assert window["interruption"]["excluded_seconds"] == 120
+    restored = MatchedSocEfficiency.from_dict(json.loads(json.dumps(trace.model.as_dict())))
+    assert restored.accepted_windows == trace.model.accepted_windows
+
+
+def test_rejection_reason_survives_idle_and_restart():
+    trace = Trace()
+    trace.cycle(unrelated_after_w=350)
+    trace.idle(20)
+    restored = MatchedSocEfficiency.from_dict(json.loads(json.dumps(trace.model.as_dict())))
+    rejected = restored.summary(trace.now)["recent_rejections"][-1]
+    assert "charge baseline uncertain" in rejected["reason"]
+    assert rejected["start_soc"] == 20
+    assert rejected["start"] < rejected["at"]
+
+
+def test_excluded_discharge_load_is_never_credited():
+    def drop_one(sample):
+        if sample["activity"] == "discharging" and sample["soc"] == 60:
+            sample.update(activity="telemetry_dropout", soc=None, load_power_w=None, ac_limit_w=None)
+    trace = Trace(edit_sample=drop_one)
+    trace.cycle()
+    window, = trace.model.accepted_windows
+    assert window["charge_kwh"] == pytest.approx(1)
+    assert window["discharge_kwh"] == pytest.approx(.75 - 250 * 120 / 3_600_000)
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"health_problem": "A safe stop is pending"}, "safe stop"),
+    ({"grid_power_w": -50}, "export"),
+    ({"grid_power_w": None, "activity": "idle"}, "meter"),
+    ({"grid_power_w": None, "ac_limit_w": 2400}, "meter"),
+    ({"grid_power_w": None, "soc": 1}, "SOC movement"),
+    ({"grid_power_w": None, "reported_charge_power_w": 2500}, "meter"),
+    ({"grid_power_w": None, "load_power_w": -1}, "Connected load"),
+    ({"activity": "grid_connected_output", "relay_state": "unavailable"}, "relay"),
+])
+def test_interruption_cannot_hide_a_contradictory_reading(changes, reason):
+    def edit(sample):
+        if sample["activity"] == "charging" and sample["soc"] == 50:
+            sample.update(changes)
+    trace = Trace(edit_sample=edit)
+    trace.cycle()
+    assert trace.model.accepted_windows == []
+    assert reason in trace.model.recent_rejections[0]["reason"]
+
+
+@pytest.mark.parametrize("condition", ["relay_switched", "changed_activity", "second_bad_sample", "long_gap"])
+def test_recovery_requires_matching_verified_endpoints(condition):
+    def edit(sample):
+        _interrupted_charge(sample, "telemetry_dropout")
+        if sample["activity"] == "charging" and sample["soc"] == 51:
+            if condition == "relay_switched":
+                sample["relay_changed_at"] += timedelta(seconds=10)
+            elif condition == "changed_activity":
+                sample["activity"] = "idle"
+            elif condition == "second_bad_sample":
+                sample.update(activity="telemetry_dropout", soc=None, load_power_w=None)
+            elif condition == "long_gap":
+                trace.now += timedelta(seconds=61)
+    trace = Trace(edit_sample=edit)
+    trace.cycle()
+    assert not trace.model.accepted_windows
+    assert trace.model.recent_rejections[0]["start_soc"] == 20
+
+
+def test_repeated_separate_spikes_exceed_combined_uncertainty_budget():
+    def edit(sample):
+        if sample["activity"] == "charging" and sample["soc"] in (40, 50):
+            sample.update(activity="grid_connected_output", reported_charge_power_w=0)
+    trace = Trace(edit_sample=edit)
+    trace.cycle()
+    assert not trace.model.accepted_windows
+    assert "Excluded 240 seconds" in trace.model.recent_rejections[0]["reason"]
+
+
+def test_three_consistent_bounded_cycles_qualify_and_damaged_evidence_cannot_restore():
+    trace = Trace(edit_sample=lambda sample: _interrupted_charge(sample, "telemetry_dropout"))
+    for _ in range(3):
+        trace.cycle()
+    assert trace.model.summary(trace.now)["status"] == "ready"
+    data = trace.model.as_dict()
+    for invalid in ({}, {"excluded_seconds": 120, "max_unmeasured_kwh": .04,
+                         "efficiency_min_pct": 50, "efficiency_max_pct": 98}):
+        data["accepted_windows"][0]["interruption"] = invalid
+        restored = MatchedSocEfficiency.from_dict(data).summary(trace.now)
+        assert restored["sample_count"] == 2
+        assert restored["planning_efficiency_pct"] is None
+
+
+def test_three_interrupted_cycles_need_consistent_uncertainty_ranges():
+    trace = Trace()
+    for delivered in (240, 250, 260):
+        def edit(sample):
+            _interrupted_charge(sample, "telemetry_dropout")
+            if sample["activity"] == "discharging":
+                sample["load_power_w"] = delivered
+        trace.edit_sample = edit
+        trace.cycle()
+    result = trace.model.summary(trace.now)
+    assert result["sample_count"] == 3
+    assert result["planning_efficiency_pct"] is None
+
+
+def test_charge_without_an_idle_baseline_is_logged_once():
+    trace = Trace()
+    trace.idle(20, minutes=5)
+    trace.sample("charging", 21, charge_w=1000)
+    trace.sample("charging", 22, charge_w=1000)
+    rejection, = trace.model.recent_rejections
+    assert rejection["start_soc"] == 21
+    assert "no stable pre-charge idle baseline" in rejection["reason"]
+
+
+def test_slow_poll_excludes_the_full_gap_and_rebuilds_an_interrupted_idle_baseline():
+    trace = Trace()
+    trace.idle(20)
+    for minute in range(60):
+        trace.sample("charging", 21 + minute, seconds=140 if minute == 30 else 60, charge_w=1000)
+    trace.idle(80)
+    for minute in range(180):
+        trace.sample("discharging", 80 - (minute + 1) / 3)
+    trace.idle(20)
+    window, = trace.model.accepted_windows
+    assert window["interruption"]["excluded_seconds"] == 140
+    assert window["charge_kwh"] == pytest.approx(59 / 60)
+
+    trace.idle(20)
+    for minute in range(12):
+        trace.sample("charging", 21 + minute, charge_w=1000)
+    trace.idle(32, minutes=5)
+    trace.sample("idle", 32, seconds=125)
+    trace.idle(32, minutes=7)
+    assert trace.model.summary(trace.now)["collection_phase"] == "post_charge_baseline"
+    trace.idle(32, minutes=4)
+    assert trace.model.summary(trace.now)["collection_phase"] == "matching_soc"
+
+
+def test_repeated_fast_dropout_reports_use_one_elapsed_interval():
+    trace = Trace()
+    trace.idle(20)
+    for minute in range(60):
+        if minute == 30:
+            for _ in range(3):
+                trace.sample("telemetry_dropout", None, seconds=15)
+        trace.sample("charging", 21 + minute, seconds=15 if minute == 30 else 60, charge_w=1000)
+    trace.idle(80)
+    for minute in range(180):
+        trace.sample("discharging", 80 - (minute + 1) / 3)
+    trace.idle(20)
+    window, = trace.model.accepted_windows
+    assert window["interruption"]["excluded_seconds"] == 60
+    assert window["charge_kwh"] == pytest.approx(59 / 60)
+
+
+def test_meter_dropout_cannot_hide_isolated_load_above_the_hardware_rating():
+    def edit(sample):
+        if sample["activity"] == "discharging" and sample["soc"] == 60:
+            sample.update(grid_power_w=None, load_power_w=2400)
+    trace = Trace(edit_sample=edit)
+    trace.cycle()
+    assert not trace.model.accepted_windows
+    assert trace.model.recent_rejections
