@@ -490,3 +490,45 @@ def test_scheduled_load_boundary_wakes_planner_before_next_tariff(monkeypatch):
         coord._cancel_price_timer()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("events", "expected_state", "solves"), [
+    ("market", "ACTIVE", 2),
+    ("repeated_market", "DEGRADED", 2),
+    ("operator", "DEGRADED", 1),
+    ("market_and_outage", "DEGRADED", 1),
+])
+def test_market_change_during_solve_revalidates_once_without_a_spurious_safe_stop(
+    monkeypatch, events, expected_state, solves,
+):
+    async def scenario():
+        coord, client, hass, _, _, optimizer = await setup(monkeypatch)
+        await coord._async_update_data()
+        coord._planning_revision += 1
+        optimizer.reset_mock()
+        executor = hass.async_add_executor_job
+        original_force_safe = coord._force_safe_if_needed
+        force_safe = AsyncMock(wraps=original_force_safe)
+        monkeypatch.setattr(coord, "_force_safe_if_needed", force_safe)
+        snapshots = AsyncMock(wraps=client.async_snapshot)
+        monkeypatch.setattr(client, "async_snapshot", snapshots)
+
+        async def change_while_solving(func, *args):
+            result = await executor(func, *args)
+            if optimizer.call_count == 1 or events == "repeated_market":
+                if events == "operator":
+                    coord._planning_revision += 1
+                else:
+                    coord._request_market_refresh()
+                if events == "market_and_outage":
+                    hass.states.async_set("binary_sensor.grid", "off")
+            return result
+
+        monkeypatch.setattr(hass, "async_add_executor_job", change_while_solving)
+        data = await coord._async_update_data()
+        assert data["system_state"] == expected_state
+        assert optimizer.call_count == solves
+        assert snapshots.await_count == solves
+        assert force_safe.await_count == (0 if events == "market" else 1)
+
+    asyncio.run(scenario())

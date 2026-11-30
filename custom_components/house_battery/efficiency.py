@@ -98,13 +98,25 @@ class MatchedSocEfficiency:
             self._invalidate("Delivery topology changed during measurement")
         values = [_number(v) for v in (soc, grid_power_w, load_power_w, capacity_kwh)]
         s, grid, load, capacity = values
-        if (
-            not self.source or not healthy or any(v is None for v in values)
-            or not 0 <= s <= 100 or grid < -5 or load < 0 or capacity <= 0
-            or activity not in {"idle", "charging", "discharging"}
-            or (activity == "discharging" and load <= 0)
-        ):
-            self._invalidate("Unavailable, unhealthy, exporting, or invalid measurements")
+        problem = None
+        if not self.source:
+            problem = "No efficiency meter configured"
+        elif not healthy:
+            problem = "Battery telemetry, grid availability or export checks prevent measurement"
+        elif grid is None:
+            problem = "Efficiency meter has no fresh active-power reading in watts"
+        elif grid < -5:
+            problem = "Efficiency meter reports grid export"
+        elif s is None or not 0 <= s <= 100:
+            problem = "Battery SOC is missing or invalid"
+        elif load is None or load < 0 or (activity == "discharging" and load == 0):
+            problem = "Connected load is missing or invalid for this activity"
+        elif capacity is None or capacity <= 0:
+            problem = "Nominal capacity is missing or invalid"
+        elif activity not in {"idle", "charging", "discharging"}:
+            problem = "Battery activity or the source supplying the connected load is unconfirmed"
+        if problem:
+            self._invalidate(problem)
             return False
         if self._capacity_kwh is not None and capacity != self._capacity_kwh:
             self.accepted_windows.clear()
@@ -180,7 +192,12 @@ class MatchedSocEfficiency:
             return
         self._idle.append({"t": point["t"], "w": point["grid"] - point["load"],
                            "soc": point["soc"]})
-        self._idle = [s for s in self._idle if s["t"] >= point["t"] - 1800][-2048:]
+        # Keep the samples bracketing the most recent ten minutes. An appliance
+        # that stopped earlier must not contaminate the immediate charge baseline.
+        cutoff = point["t"] - _BASELINE_SECONDS
+        while len(self._idle) > 1 and self._idle[1]["t"] <= cutoff:
+            del self._idle[0]
+        self._idle = self._idle[-2048:]
 
     def _baseline(self) -> dict[str, float] | None:
         if len(self._idle) < 6 or self._idle[-1]["t"] - self._idle[0]["t"] < _BASELINE_SECONDS:
@@ -293,12 +310,31 @@ class MatchedSocEfficiency:
         stable = bool(self.source) and len(recent) >= 3 and max(w["efficiency"] for w in recent) - min(
             w["efficiency"] for w in recent
         ) <= 0.08
+        if self._charge and self._charge.get("ended"):
+            phase = "post_charge_baseline"
+        elif self._charge:
+            phase = "measuring_charge"
+        elif self._cycle:
+            phase = "matching_soc"
+        elif self._idle:
+            phase = "idle_baseline"
+        else:
+            phase = "awaiting_valid_samples"
+        progress = {
+            "idle_baseline": "Collecting ten minutes of stable idle grid and connected-load readings",
+            "measuring_charge": "Measuring grid energy during charging",
+            "post_charge_baseline": "Waiting for a stable idle baseline after charging",
+            "matching_soc": "Tracking energy until SOC returns to the starting level at idle",
+        }
         return {
             "efficiency_pct": candidate,
             "planning_efficiency_pct": candidate if stable else None,
             "status": "ready" if stable else "learning" if self.source else "not_configured",
             "method": "matched_soc_grid_meter",
-            "reason": self._reason, "source": self.source,
+            "reason": progress.get(phase, self._reason), "source": self.source,
+            "last_window_event": self._reason,
+            "collection_phase": phase,
+            "cycle_start_soc": self._cycle["soc_start"] if self._cycle else None,
             "sample_count": len(self.accepted_windows), "required_samples": 3,
             "charge_kwh": charge, "discharge_kwh": discharge,
             "accepted_windows": [dict(w) for w in self.accepted_windows],

@@ -369,6 +369,13 @@ SENSORS = (
         precision=3,
     ),
     FbpSensorDescription(
+        key="planning_efficiency_pct",
+        name="Planning round-trip efficiency",
+        icon="mdi:battery-sync",
+        unit=PERCENTAGE,
+        precision=1,
+    ),
+    FbpSensorDescription(
         key="learned_efficiency_pct",
         name="Learned round-trip efficiency",
         icon="mdi:percent-circle",
@@ -396,14 +403,14 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator: Fbp1200Coordinator = entry.runtime_data
-    # This sensor duplicated ``Current plan slot.action``. Remove its registry
-    # entry as it is no longer provided, so it does not linger unavailable.
     registry = er.async_get(hass)
-    old_entity_id = registry.async_get_entity_id(
-        "sensor", DOMAIN, f"{entry.entry_id}_current_action"
-    )
-    if old_entity_id:
-        registry.async_remove(old_entity_id)
+    retired_sensors = ["current_action", "battery_discharge_power_w", "pv_power_w"]
+    if coordinator.is_direct_local:
+        retired_sensors.append("learned_capacity_kwh")
+    for key in retired_sensors:
+        old_entity_id = registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_{key}")
+        if old_entity_id:
+            registry.async_remove(old_entity_id)
     if coordinator.is_direct_local:
         for suffix in ("native_minimum_soc", "native_maximum_soc"):
             old_number = registry.async_get_entity_id(
@@ -444,7 +451,8 @@ async def async_setup_entry(
                 if coordinator.is_direct_local
                 else []
             ),
-            *(FbpValueSensor(coordinator, description) for description in SENSORS),
+            *(FbpValueSensor(coordinator, description) for description in SENSORS
+              if not (coordinator.is_direct_local and description.key == "learned_capacity_kwh")),
         ]
     )
 
@@ -961,16 +969,20 @@ class FbpBatteryLearningSensor(Fbp1200Entity, SensorEntity):
 
     @property
     def native_value(self) -> str:
-        return (
-            "ready"
-            if self.coordinator.data.get("capacity_learning_ready")
-            and self.coordinator.data.get("efficiency_learning_ready")
-            else "learning"
-        )
+        data = self.coordinator.data
+        models = [model for model in ("capacity", "efficiency")
+                  if data.get(f"{model}_learning_supported", True)]
+        if not models:
+            return "not_configured"
+        return "ready" if all(data.get(f"{model}_learning_ready") for model in models) else "learning"
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         keys = (
+            "capacity_learning_supported",
+            "efficiency_learning_supported",
+            "planning_efficiency_pct",
+            "planning_efficiency_source",
             "capacity_learning_samples",
             "capacity_learning_ready",
             "efficiency_learning_samples",
@@ -1078,6 +1090,9 @@ class FbpMeasuredRoundTripEfficiencySensor(Fbp1200Entity, SensorEntity):
             "measurement_source": summary.get("source"),
             "measurement_method": summary.get("method"),
             "quality_reason": summary.get("reason"),
+            "collection_phase": summary.get("collection_phase"),
+            "cycle_start_soc": summary.get("cycle_start_soc"),
+            "last_window_event": summary.get("last_window_event"),
             "matched_soc_periods": summary.get("sample_count", 0),
             "planning_efficiency_pct": summary.get("effective_planning_efficiency_pct"),
             "planning_efficiency_source": summary.get("planning_efficiency_source"),
@@ -1248,6 +1263,12 @@ class FbpValueSensor(Fbp1200Entity, SensorEntity):
         self._attr_suggested_display_precision = description.precision
         self._attr_device_class = description.device_class
         self._attr_state_class = description.state_class
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self.description.key == "planning_efficiency_pct":
+            return {"source": self.coordinator.data.get("planning_efficiency_source")}
+        return None
 
     @property
     def last_reset(self) -> datetime | None:

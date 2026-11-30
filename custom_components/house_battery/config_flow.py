@@ -16,11 +16,8 @@ from .const import (
     CONF_BATTERY_DISCHARGE_POWER,
     CONF_CHARGE_POWER_CONTROL,
     CONF_COMMISSIONED,
-    CONF_DISCHARGE_POWER_CONTROL,
     CONF_DEVICE_TYPE,
-    DEVICE_ENTITY_CONTROLS,
-    DEVICE_ECOFLOW,
-    DEVICE_FOSSIBOT,
+    CONF_DISCHARGE_POWER_CONTROL,
     CONF_ECOFLOW_AC_PORT_SWITCH,
     CONF_ECOFLOW_CAPACITY_KWH,
     CONF_ECOFLOW_DISCHARGE_POWER_W,
@@ -39,14 +36,17 @@ from .const import (
     CONF_PRICE_FORECAST_ENTITY,
     CONF_SOC,
     DEFAULT_PORT,
+    DEVICE_ECOFLOW,
+    DEVICE_ENTITY_CONTROLS,
+    DEVICE_FOSSIBOT,
     DOMAIN,
     NAME,
 )
-from .local_tcp import FbpLocalTcpClient, LocalProtocolError
 from .ecoflow_capabilities import (
     ecoflow_charge_power_limit_w,
     ecoflow_soc_control_range,
 )
+from .local_tcp import FbpLocalTcpClient, LocalProtocolError
 
 
 def _entity(domain: str | list[str]) -> selector.EntitySelector:

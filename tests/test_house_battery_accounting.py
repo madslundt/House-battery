@@ -59,8 +59,8 @@ def test_verified_idle_standby_input_is_not_booked_as_battery_charge(
             status = await coord._async_update_data()
 
         assert coord._local_snapshot.raw_reported_charge_power_w == 48
-        assert coord.runtime.ledger.total_charge_kwh == pytest.approx(expected_charge * 14 / 60 / 1000)
-        assert coord.runtime.ledger.total_charge_cost_dkk == pytest.approx(expected_charge * 14 / 60 / 1000 * 4)
+        assert coord.runtime.ledger.total_charge_kwh == pytest.approx(expected_charge * 15 / 60 / 1000)
+        assert coord.runtime.ledger.total_charge_cost_dkk == pytest.approx(expected_charge * 15 / 60 / 1000 * 4)
         assert sum(block["charge_kwh"] for block in status["actual_history_blocks"]) == pytest.approx(expected_charge * 15 / 60 / 1000)
         assert status["battery_charge_power_w"] == expected_charge
         assert status["power_source"] == ("grid" if expected_charge == 0 else "charging")
@@ -103,9 +103,9 @@ def test_legacy_nonfinite_tariffs_keep_energy_and_resume_after_reload(old_price:
             )
 
         assert restored.ledger.total_discharge_kwh == pytest.approx(0.25)
-        assert restored.ledger.total_charge_kwh == pytest.approx(14 / 60)
-        assert restored.ledger.total_charge_cost_dkk == pytest.approx(14 / 30)
-        assert restored.ledger.total_battery_net_savings_dkk == pytest.approx(-14 / 30)
+        assert restored.ledger.total_charge_kwh == pytest.approx(15 / 60)
+        assert restored.ledger.total_charge_cost_dkk == pytest.approx(15 / 30)
+        assert restored.ledger.total_battery_net_savings_dkk == pytest.approx(-15 / 30)
 
     asyncio.run(scenario())
 
@@ -135,7 +135,7 @@ def test_repairing_unknown_ledger_amounts_preserves_valid_negative_tariff_eviden
     assert restored.savings_intervals == 1
 
 
-@pytest.mark.parametrize("resume_minute,expected_kwh", [(13, 13 / 60), (20, 0.2)])
+@pytest.mark.parametrize("resume_minute,expected_kwh", [(13, 14 / 60), (20, 0.2)])
 def test_open_accounting_interval_survives_restart_without_filling_offline_time(
     resume_minute: int, expected_kwh: float
 ) -> None:
@@ -637,3 +637,43 @@ def test_coordinator_publishes_battery_finances_to_sensors(
                 assert sensor.last_reset == calendar_period_bounds(now)[period][0]
         if period != "lifetime":
             assert coordinator.data[period]["net_savings_dkk"] is None
+
+
+def test_irregular_sampling_splits_energy_and_price_at_actual_boundaries():
+    from house_battery.evidence import EvidenceCollector
+    from house_battery.runtime import RuntimeState
+
+    async def scenario():
+        runtime = RuntimeState()
+
+        async def save():
+            pass
+
+        collector = EvidenceCollector(lambda: runtime, lambda: None, save, lambda: None)
+        start = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+        price_change = start + timedelta(seconds=890)
+        for seconds in [*range(0, 900, 80), 960]:
+            stamp = start + timedelta(seconds=seconds)
+            first = stamp < price_change
+            await collector.async_observe(
+                stamp, 2 if first else 5, Action.CHARGE, 50, 1000, 0,
+                tariff_start=start if first else price_change,
+                tariff_end=price_change if first else start + timedelta(hours=1),
+            )
+        closed = runtime.ledger.intervals[0]
+        assert closed.battery_charge_kwh == pytest.approx(.25)
+        assert closed.charge_cost_dkk == pytest.approx((890 * 2 + 10 * 5) / 3600)
+        assert runtime.accounting_interval.charge_wh == pytest.approx(1000 / 60)
+        assert runtime.accounting_interval.charge_cost_dkk == pytest.approx(5 / 60)
+
+    asyncio.run(scenario())
+
+
+def test_household_savings_pair_each_load_and_import_reading_with_its_tariff():
+    accumulator = IntervalAccumulator(datetime(2026, 11, 30, 12, tzinfo=UTC))
+    for watts, price in [(1200, 4), (200, 1)]:
+        accumulator.add(seconds=450, load_w=watts, grid_power_w=0, charge_w=0,
+                        discharge_w=watts, price=price, soc=50, action=Action.BATTERY)
+    closed = EnergyLedger().close(accumulator, .35)
+    assert closed.baseline_cost_dkk == pytest.approx((1.2 * 4 + .2 * 1) / 8)
+    assert closed.net_savings_dkk == pytest.approx(closed.baseline_cost_dkk - .175 * .35)

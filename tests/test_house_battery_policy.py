@@ -209,3 +209,19 @@ def test_grid_availability_is_parsed_only_from_its_explicit_state() -> None:
     assert parse_grid_available("unavailable") is None
     assert parse_grid_available("unknown") is None
     assert parse_grid_available(None) is None
+
+
+def test_tariff_diagnostics_require_a_later_confirmed_discharge():
+    from house_battery.policy import known_price_opportunity
+
+    config = replace(settings(), round_trip_efficiency=.8, degradation_cost_dkk_per_kwh=.35)
+    slots = _hourly_prices([9, -1, 3])
+    result = known_price_opportunity(slots + [replace(slots[-1], price=100, source="forecast")], config)
+    assert result["price_spread_dkk_per_kwh"] == 10
+    assert result["effective_margin_dkk_per_kwh"] == pytest.approx(3 + 1 / .8 - .35)
+    assert result["extra_storage_known_slot_count"] == 3
+    assert result["extra_storage_charge_price_dkk_per_kwh"] == -1
+    assert result["extra_storage_discharge_price_dkk_per_kwh"] == 3
+    assert known_price_opportunity(slots[:2], config)["effective_margin_dkk_per_kwh"] < 0
+    assert known_price_opportunity(slots[:1], config)["effective_margin_dkk_per_kwh"] is None
+    assert known_price_opportunity([], config)["price_spread_dkk_per_kwh"] is None

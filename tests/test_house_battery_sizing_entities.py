@@ -15,8 +15,8 @@ from homeassistant.helpers.entity import EntityCategory
 sys.path.insert(0, str(Path(__file__).parents[1] / "custom_components"))
 
 from house_battery.const import (
-    CONF_DEVICE_TYPE,
     CONF_CHARGE_POWER_CONTROL,
+    CONF_DEVICE_TYPE,
     CONF_ECOFLOW_CAPACITY_KWH,
     CONF_ECOFLOW_DISCHARGE_POWER_W,
     CONF_MAX_SOC_CONTROL,

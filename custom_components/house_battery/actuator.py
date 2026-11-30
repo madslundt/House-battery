@@ -27,9 +27,9 @@ from .const import (
     MODE_GRID,
     MODE_SAFE,
 )
-from .models import Action
 from .control_errors import CommandSuperseded
 from .ecoflow_control import EcoFlowControlAdapter
+from .models import Action
 from .runtime import RuntimeState
 
 _LOGGER = logging.getLogger(__name__)

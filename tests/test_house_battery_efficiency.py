@@ -321,3 +321,20 @@ def test_partial_corroboration_is_rejected() -> None:
         trace.sample("discharging", 80 - (minute + 1) / 3)
     trace.idle(20)
     assert trace.model.summary(trace.now)["sample_count"] == 0
+
+
+def test_settled_idle_baseline_recovers_after_an_earlier_household_load():
+    trace = Trace()
+    trace.idle(20, minutes=12, unrelated_w=550)
+    trace.idle(20, minutes=11)
+    assert trace.model.summary(trace.now)["collection_phase"] == "matching_soc"
+    trace.sample("charging", 21, charge_w=1000)
+    assert trace.model.summary(trace.now)["collection_phase"] == "measuring_charge"
+    trace.sample("idle", 21, healthy=False)
+    assert trace.model.summary(trace.now)["collection_phase"] == "awaiting_valid_samples"
+    trace.idle(21, minutes=2)
+    result = trace.model.summary(trace.now)
+    assert result["collection_phase"] == "idle_baseline"
+    assert "stable idle" in result["reason"]
+    assert "prevent measurement" in result["last_window_event"]
+    assert result["sample_count"] == 0

@@ -226,15 +226,13 @@ class EcoFlowControlAdapter:
                 )
             control._check_command_current(generation)
 
-            if battery_transfer:
-                # Confirm the SOC cutoff before transferring the load.
-                if not await control.async_set_grid_isolation(
-                    False, generation=generation
-                ):
-                    return False, (
-                        "grid isolation switch did not confirm off; "
-                        "discharge inhibited"
-                    )
+            # Confirm the SOC cutoff before transferring the load.
+            if battery_transfer and not await control.async_set_grid_isolation(
+                False, generation=generation
+            ):
+                return False, (
+                    "grid isolation switch did not confirm off; discharge inhibited"
+                )
         except CommandSuperseded:
             raise
         except Exception as exc:

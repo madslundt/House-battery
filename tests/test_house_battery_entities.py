@@ -246,8 +246,9 @@ def test_current_plan_slot_uses_published_action_when_optimizer_disagrees() -> N
     )
 
 
-def test_sensor_setup_removes_redundant_current_decision_entity(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("direct", [True, False])
+def test_sensor_setup_retires_only_inapplicable_entries(
+    monkeypatch: pytest.MonkeyPatch, direct: bool,
 ) -> None:
     removed: list[str] = []
 
@@ -255,12 +256,8 @@ def test_sensor_setup_removes_redundant_current_decision_entity(
         def async_get_entity_id(
             self, domain: str, platform: str, unique_id: str
         ) -> str:
-            assert (domain, platform, unique_id) == (
-                "sensor",
-                "house_battery",
-                "entry-1_current_action",
-            )
-            return "sensor.house_battery_current_decision"
+            assert platform == "house_battery" and unique_id.startswith("entry-1_")
+            return f"{domain}.{unique_id.removeprefix('entry-1_')}"
 
         def async_remove(self, entity_id: str) -> None:
             removed.append(entity_id)
@@ -271,14 +268,18 @@ def test_sensor_setup_removes_redundant_current_decision_entity(
         data={},
         config={},
         device_info={},
-        is_direct_local=False,
+        is_direct_local=direct,
     )
     entry = SimpleNamespace(runtime_data=coordinator, entry_id="entry-1")
     entities = []
 
     asyncio.run(async_setup_sensor_entry(SimpleNamespace(), entry, entities.extend))
 
-    assert removed == ["sensor.house_battery_current_decision"]
+    retired = {"sensor.current_action", "sensor.battery_discharge_power_w", "sensor.pv_power_w"}
+    if direct:
+        retired.update({"sensor.learned_capacity_kwh", "number.native_minimum_soc", "number.native_maximum_soc"})
+    assert set(removed) == retired
+    assert any(entity.unique_id == "entry-1_learned_capacity_kwh" for entity in entities) == (not direct)
     assert any(entity.unique_id == "entry-1_current_plan_slot" for entity in entities)
     assert not any(entity.unique_id == "entry-1_current_action" for entity in entities)
 

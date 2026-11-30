@@ -16,10 +16,12 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
+    DOMAIN,
     OVERRIDE_AUTO,
     OVERRIDE_OPTIONS,
 )
@@ -34,6 +36,11 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator: Fbp1200Coordinator = entry.runtime_data
+    registry = er.async_get(hass)
+    for key in ("operating_mode", "storage_override"):
+        old_entity_id = registry.async_get_entity_id("select", DOMAIN, f"{entry.entry_id}_{key}")
+        if old_entity_id:
+            registry.async_remove(old_entity_id)
     async_add_entities([FbpOperatingModeSelect(coordinator)])
 
 

@@ -121,16 +121,16 @@ def test_runtime_updates_from_live_load_even_while_grid_supplies_it():
         status = await coord._async_update_data()
         assert status["battery_runtime_hours"] == pytest.approx(4.32)
         assert status["battery_runtime_reserve_soc"] == 20
-        # Promoted capacity and efficiency estimates replace configured fallbacks.
+        # Legacy flow samples cannot calibrate a direct-local installation.
         for _ in range(5):
             coord.runtime.battery_learner.add_capacity_sample(1800)
             coord.runtime.battery_learner.add_efficiency_sample(0.64)
         status = await coord._async_update_data()
-        assert status["battery_runtime_hours"] == pytest.approx(3.456)
+        assert status["battery_runtime_hours"] == pytest.approx(4.32)
         # A price-feed failure must not erase an otherwise valid physical estimate.
         hass.states.async_remove("sensor.prices")
         status = await coord._async_update_data()
-        assert status["battery_runtime_hours"] == pytest.approx(3.456)
+        assert status["battery_runtime_hours"] == pytest.approx(4.32)
         client.unavailable = True
         status = await coord._async_update_data()
         assert status["battery_runtime_hours"] is None

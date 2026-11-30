@@ -9,12 +9,37 @@ meter never invents zero-energy or battery-flow evidence.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import pairwise
 from math import isfinite, sqrt
 
 from .accounting import IntervalAccumulator
 from .models import GRID_POWER_IMPORT_POSITIVE, Action, PowerFlowSnapshot
 from .runtime import RuntimeState
+
+
+@dataclass(slots=True)
+class _PowerSample:
+    at: datetime
+    price: float | None
+    tariff_end: datetime | None
+    action: Action
+    soc: float
+    charge_w: float
+    discharge_w: float
+    flow: PowerFlowSnapshot | None
+
+    def accumulate(
+        self, interval: IntervalAccumulator, seconds: float, price: float | None, flow_available: bool,
+    ) -> None:
+        interval.add(
+            seconds=seconds, load_w=self.flow.load_w if self.flow else 0.0,
+            grid_power_w=self.flow.grid_power_w if self.flow else 0.0,
+            grid_sign=GRID_POWER_IMPORT_POSITIVE, charge_w=self.charge_w, discharge_w=self.discharge_w,
+            price=price, soc=self.soc, action=self.action,
+            flow_available=flow_available and self.flow is not None and self.flow.flow_available,
+        )
 
 
 class EvidenceCollector:
@@ -33,8 +58,7 @@ class EvidenceCollector:
         self._load_power = load_power
         # The persisted cursor explains the last stored observation, but the
         # first observation in a new collector never integrates offline time.
-        self._accounting_started = False
-        self._flow_was_available = False
+        self._last_power: _PowerSample | None = None
         self._battery_sample_at: datetime | None = None
         self._load_bucket_start: datetime | None = None
         self._load_bucket_wh = 0.0
@@ -53,6 +77,8 @@ class EvidenceCollector:
         battery_charge_power_w: float | None = None,
         battery_discharge_power_w: float | None = None,
         battery_learning_enabled: bool = True,
+        tariff_start: datetime | None = None,
+        tariff_end: datetime | None = None,
     ) -> None:
         flow = self._flow()
         await self._learn_load(now, self._load_power())
@@ -66,6 +92,7 @@ class EvidenceCollector:
             flow,
             battery_charge_power_w,
             battery_discharge_power_w,
+            tariff_start, tariff_end,
         )
 
     async def _learn_load(self, now: datetime, watts: float | None) -> None:
@@ -109,16 +136,10 @@ class EvidenceCollector:
         flow: PowerFlowSnapshot | None,
         battery_charge_power_w: float | None,
         battery_discharge_power_w: float | None,
+        tariff_start: datetime | None, tariff_end: datetime | None,
     ) -> None:
         runtime = self._runtime()
         bucket = now.replace(minute=(now.minute // 15) * 15, second=0, microsecond=0)
-        if runtime.accounting_interval and runtime.accounting_interval.start != bucket:
-            completed = runtime.accounting_interval
-            runtime.ledger.close(
-                completed, runtime.settings["degradation_cost_dkk_per_kwh"]
-            )
-            runtime.accounting_interval = None
-            await self._save()
         flow_available = flow is not None and flow.flow_available
         charge_w = (
             flow.battery_charge_power_w
@@ -130,38 +151,48 @@ class EvidenceCollector:
             if flow_available and battery_discharge_power_w is None
             else battery_discharge_power_w
         )
-        if (
-            soc is None or not isfinite(soc) or not 0 <= soc <= 100
-            or charge_w is None or not isfinite(charge_w)
-            or discharge_w is None or not isfinite(discharge_w)
-        ):
-            runtime.accounting_sample_at = None
-            self._flow_was_available = False
+        price = price if price is not None and isfinite(price) else None
+        previous = self._last_power
+        if previous is not None and now < previous.at:
             return
-        if runtime.accounting_interval is None:
+        valid = (
+            soc is not None and isfinite(soc) and 0 <= soc <= 100
+            and charge_w is not None and isfinite(charge_w)
+            and discharge_w is not None and isfinite(discharge_w)
+        )
+        self._last_power = (
+            _PowerSample(now, price, tariff_end, action, soc, charge_w, discharge_w, flow)
+            if valid else None
+        )
+        runtime.accounting_sample_at = now if valid else None
+        interval = runtime.accounting_interval
+        closing_interval = interval is not None and interval.start < bucket
+        if previous and interval and valid and 0 < (now - previous.at).total_seconds() <= 120:
+            # Hold the last measured power up to the new sample. Split at both
+            # accounting and actual tariff boundaries, including mixed cadences.
+            edges = {previous.at, now}
+            for edge in (bucket, previous.tariff_end, tariff_start):
+                if edge is not None and previous.at < edge < now:
+                    edges.add(edge)
+            for left, right in pairwise(sorted(edges)):
+                if left >= interval.start + timedelta(minutes=15):
+                    runtime.ledger.close(interval, runtime.settings["degradation_cost_dkk_per_kwh"])
+                    interval = runtime.accounting_interval = IntervalAccumulator(bucket)
+                applied_price = previous.price
+                if previous.tariff_end is not None and left >= previous.tariff_end:
+                    applied_price = None
+                if tariff_start is not None and left >= tariff_start:
+                    applied_price = price
+                previous.accumulate(interval, (right - left).total_seconds(), applied_price, flow_available)
+                if right == now:
+                    interval.soc_last = soc
+        if interval and interval.start < bucket:
+            runtime.ledger.close(interval, runtime.settings["degradation_cost_dkk_per_kwh"])
+            runtime.accounting_interval = None
+        if runtime.accounting_interval is None and valid:
             runtime.accounting_interval = IntervalAccumulator(bucket)
-        gap = (
-            max(0.0, (now - runtime.accounting_sample_at).total_seconds())
-            if self._accounting_started and runtime.accounting_sample_at
-            else 0
-        )
-        elapsed = min(60.0, gap) if gap <= 120 else 0.0
-        runtime.accounting_sample_at = now
-        self._accounting_started = True
-        runtime.accounting_interval.add(
-            seconds=elapsed,
-            load_w=flow.load_w if flow_available else 0.0,
-            grid_power_w=flow.grid_power_w if flow_available else 0.0,
-            grid_sign=GRID_POWER_IMPORT_POSITIVE,
-            charge_w=charge_w or 0.0,
-            discharge_w=discharge_w or 0.0,
-            price=price if price is not None and isfinite(price) else None,
-            soc=flow.soc if flow_available else soc,
-            action=action,
-            # A recovered meter cannot describe the preceding missing sample.
-            flow_available=flow_available and self._flow_was_available,
-        )
-        self._flow_was_available = flow_available
+        if closing_interval:
+            await self._save()
 
     async def _learn_battery(
         self,

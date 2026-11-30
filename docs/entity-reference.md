@@ -71,8 +71,8 @@ local TCP or command failures.
 | **Average charge price / discharge value** | Energy-weighted known tariff for charge/discharge energy estimated by integrating reported battery power. Corresponding DKK cost/value totals are available. These are battery-energy tariff estimates, not a complete household bill calculation. |
 | **Battery charge cost / discharge value** | Recorded charge energy × tariff paid and discharge energy × tariff avoided, summed for today, yesterday, this/last week, this/last month, and total. Works from battery telemetry and known prices without a CT meter or whole-house load sensor. |
 | **Battery net savings** | Discharge value minus charge cost in DKK for the same periods. This is the battery's recorded monetary return before wear and purchase cost; it is separate from the balanced household **Estimated realized savings** estimate. |
-| **Known price spread** | Highest minus lowest price in the known future horizon. |
-| **Best effective price margin** | Best spread after round-trip losses and degradation cost. It must clear the effective profit margin; the configured **Minimum required profit** applies while adaptive planning is off or still learning. |
+| **Known price spread** | Highest minus lowest confirmed price across the contiguous horizon beginning at the current tariff. A single known interval has a spread of zero. |
+| **Best effective price margin** | Best margin from buying in one confirmed interval and discharging in a later one, after conversion losses and wear. A negative margin indicates a loss. The sensor needs two known intervals. The optimizer also considers load, SOC, the profit hurdle and switching costs. |
 | **Effective charge target SOC** | Actual ceiling for this plan: normal maximum or the temporary opportunistic ceiling. |
 | **Extra storage policy** | `normal` or `active`, with the effective target and explanation in attributes. With opt-in enabled, meaningful extra charging can activate when it improves the risk-adjusted objective, including enabled forecasts and conservative value for energy left beyond the horizon. A relative-price reference uses the next seven days and qualified recent historical import prices, allowing very cheap periods to fill to 100% even when some energy remains stored. Manual overrides use the normal charge ceiling. |
 
@@ -85,7 +85,9 @@ one minute. Missing/invalid SOC or load, including zero load, produces an unknow
 estimate instead of an infinite duration.
 
 Battery financial totals update after each completed 15-minute ledger interval
-with sufficient telemetry. Only energy with known prices contributes to the
+with sufficient telemetry. Each reading supplies the power estimate until the next
+valid reading, up to two minutes later. Elapsed time is split at tariff and ledger
+boundaries. Household costs use the tariff for each measured portion of load and import. Only energy with known prices contributes to the
 cost/value totals; missing historic prices are not reconstructed. Negative
 prices and negative returns are preserved. A charge-only day can have negative
 net savings while the stored energy is used on a later day. Net savings excludes
@@ -112,10 +114,11 @@ known expensive window has enough forecast load to use the extra energy. With
 | **Equivalent full cycles** | Lifetime discharged energy divided by usable capacity. One 1.958 kWh discharge is roughly one equivalent cycle. |
 | **Estimated battery degradation** | Capacity loss estimated from learned capacity when available, otherwise from cycle-life reference. It is not a BMS warranty value. |
 | **Estimated remaining capacity** | 100% minus the estimated degradation. |
-| **Learned usable capacity** | Capacity inferred from sufficiently stable charge/discharge observations. |
+| **Learned usable capacity** | Capacity inferred from qualified balanced-flow observations on entity-based installations. Direct-local installations use the configured nominal capacity and omit this sensor. |
+| **Planning round-trip efficiency** | The percentage the optimizer currently uses. Its source identifies the configured fallback, qualified matched-SOC measurement or legacy balanced-flow estimate. Enabled by default when an efficiency meter is bound. |
 | **Learned round-trip efficiency** | Qualified round-trip efficiency adopted by planning. With an efficiency grid meter bound, three consistent independent matched-SOC periods are required; otherwise the configured fallback applies. Legacy balanced-flow learning remains available without that binding. |
-| **Measured round-trip efficiency** | With a true active-power efficiency meter configured, estimates charging input after idle-baseline subtraction and connected load delivered across matching-SOC periods. A stable whole-home meter or correctly scoped phase meter can be used. Attributes identify candidate/qualified values, accepted periods, quality reason and the effective planning source. There is no hardcoded target efficiency; the configured fallback applies until evidence qualifies. Without the meter, the original seven-day battery-telemetry ratio remains diagnostic only. |
-| **Battery learning** | `learning` until both capacity and efficiency are reliable; attributes show sample counts/readiness. |
+| **Measured round-trip efficiency** | With a true active-power efficiency meter configured, estimates charging input after idle-baseline subtraction and connected load delivered across matching-SOC periods. A stable whole-home meter or correctly scoped phase meter can be used. Attributes show the current collection phase, cycle starting SOC, most recent window event, accepted periods and effective planning source. There is no hardcoded target efficiency; the configured fallback applies until evidence qualifies. Without the meter, the original seven-day battery-telemetry ratio remains diagnostic only. |
+| **Battery learning** | `learning` while a supported model gathers evidence, `ready` when all supported models qualify, or `not_configured` when neither model has the necessary inputs. A direct-local installation with an efficiency meter qualifies on efficiency alone. Attributes show support, sample counts and readiness for each model. |
 | **Load learning coverage** | Percentage of the 7-day, 15-minute demand profile with enough observations. Higher is better. |
 | **Load forecast mean absolute error** | MAE in W of saved advance predictions against substantially covered measured demand. Unavailable until issued predictions can be scored. Optimizer state attributes provide lead-band scores, coverage and bias; the old online smoothing error is separate. |
 | **External price forecast accuracy** | `unknown`, `excellent`, `good`, `fair`, or `poor` for the displayed primary source. The `price_forecast_sources` attribute provides independent MAE, bias, sample count, buffer coverage, update time, and validation status for every configured source. | A positive 0.18 DKK/kWh bias means that source is normally 0.18 too high; raise the uncertainty buffer or keep use disabled if that makes marginal cycles unsafe. |

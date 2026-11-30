@@ -13,8 +13,8 @@ from house_battery.config_flow import (
     Fbp1200ConfigFlow,
     Fbp1200OptionsFlow,
     _direct_schema,
-    _schema,
     _ecoflow_ratings_schema,
+    _schema,
     _validate_ecoflow_bindings,
 )
 from house_battery.const import (
@@ -24,7 +24,6 @@ from house_battery.const import (
     CONF_CHARGE_POWER_CONTROL,
     CONF_COMMISSIONED,
     CONF_DEVICE_TYPE,
-    DEVICE_ECOFLOW,
     CONF_DISCHARGE_POWER_CONTROL,
     CONF_ECOFLOW_AC_PORT_SWITCH,
     CONF_ECOFLOW_CAPACITY_KWH,
@@ -44,6 +43,7 @@ from house_battery.const import (
     CONF_PRICE_FORECAST_ENTITIES,
     CONF_PRICE_FORECAST_ENTITY,
     CONF_SOC,
+    DEVICE_ECOFLOW,
 )
 
 

@@ -7,13 +7,13 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import ceil, floor, isfinite, sqrt
+from typing import NamedTuple
 
 from .capabilities import DeliveryTopology
 from .models import Action, Plan, PlannedSlot, PlannerSettings, PriceSlot
 
 
-@dataclass(frozen=True, slots=True)
-class _State:
+class _State(NamedTuple):
     """Stored energy and physical mode at the end of an interval."""
 
     energy_step: int
@@ -117,9 +117,32 @@ def _terminal_prices(slots: list[PriceSlot]) -> tuple[float, float]:
     return lower, inventory
 
 
-def _allowed_actions() -> tuple[Action, ...]:
-    """All physical actions are candidates at every price interval."""
-    return (Action.GRID, Action.BATTERY, Action.CHARGE)
+@dataclass(frozen=True, slots=True)
+class _SlotLimits:
+    """AC energy budgets shared by every candidate in one tariff interval."""
+
+    efficiency: float
+    charge_input_wh: float
+    discharge_output_wh: float
+    isolated: bool
+
+    @classmethod
+    def from_slot(cls, slot: PriceSlot, settings: PlannerSettings) -> _SlotLimits:
+        hours = slot.hours
+        load_w = max(0.0, slot.expected_load_wh) / hours
+        capabilities = settings.control_capabilities
+        isolated = capabilities.topology is DeliveryTopology.MAINS_ISOLATED
+        if isolated:
+            feasible = capabilities.discharge_load_feasible(settings.discharge_power_w, load_w)
+            discharge_w = load_w if feasible else 0.0
+        else:
+            discharge_w = capabilities.discharge_setpoint_w(settings.discharge_power_w, load_w)
+        return cls(
+            sqrt(settings.round_trip_efficiency),
+            max(0.0, settings.charge_power_w - load_w) * hours,
+            discharge_w * hours,
+            isolated,
+        )
 
 
 def _low_soc_weight(
@@ -166,6 +189,7 @@ def _slot_transition(
     action: Action,
     slot: PriceSlot,
     settings: PlannerSettings,
+    limits: _SlotLimits,
     minimum_step: int,
     maximum_step: int,
     *,
@@ -177,8 +201,7 @@ def _slot_transition(
         return None
     energy_wh = state.energy_step * settings.energy_step_wh
     load_wh = max(0.0, slot.expected_load_wh)
-    charge_efficiency = sqrt(settings.round_trip_efficiency)
-    discharge_efficiency = charge_efficiency
+    charge_efficiency = discharge_efficiency = limits.efficiency
     changed = action != state.action
     switch_cost = settings.switching_penalty_dkk if changed else 0.0
 
@@ -186,10 +209,7 @@ def _slot_transition(
     charged_wh = 0.0
     discharged_wh = 0.0
     can_move = False
-    isolated_discharge = (
-        action is Action.BATTERY
-        and settings.control_capabilities.topology is DeliveryTopology.MAINS_ISOLATED
-    )
+    isolated_discharge = action is Action.BATTERY and limits.isolated
     rounding_loss_wh = 0.0
     reason = "Grid supplies forecast load while energy is held for a better interval"
     if not settings.discharge_enabled:
@@ -197,11 +217,9 @@ def _slot_transition(
 
     if action is Action.CHARGE:
         headroom_wh = max(0.0, maximum_step * settings.energy_step_wh - energy_wh)
-        load_power_w = load_wh / slot.hours if slot.hours > 0 else 0.0
-        available_charge_input_w = max(0.0, settings.charge_power_w - load_power_w)
-        charge_budget_wh = available_charge_input_w * slot.hours * charge_efficiency
+        charge_budget_wh = limits.charge_input_wh * charge_efficiency
         input_wh = min(
-            available_charge_input_w * slot.hours,
+            limits.charge_input_wh,
             headroom_wh / charge_efficiency,
         )
         can_move = input_wh > 0
@@ -234,24 +252,15 @@ def _slot_transition(
         # for its terminal value. Discharge is still capped by the load, which is
         # what keeps the physical model consistent with zero export.
         available_wh = max(0.0, energy_wh - minimum_step * settings.energy_step_wh)
-        load_power_w = load_wh / slot.hours if slot.hours > 0 else 0.0
-        discharge_power_w = settings.control_capabilities.discharge_setpoint_w(
-            settings.discharge_power_w, load_power_w,
-        )
-        if isolated_discharge:
-            # A custom setpoint is only an eligibility guard for backup output:
-            # its physical power semantics remain unverified. Bound isolated
-            # supply by the configured output capability and require the whole
-            # connected load. There is no grid path to cover a shortfall.
-            if (
-                not settings.control_capabilities.discharge_load_feasible(settings.discharge_power_w, load_power_w)
-                or load_wh > available_wh * discharge_efficiency + 1e-9
-            ):
-                return None
-            discharge_power_w = load_power_w
+        # Backup output must supply the entire connected load with no grid shortfall.
+        if isolated_discharge and (
+            limits.discharge_output_wh <= 0
+            or load_wh > available_wh * discharge_efficiency + 1e-9
+        ):
+            return None
         deliverable_wh = min(
             load_wh,
-            discharge_power_w * slot.hours,
+            limits.discharge_output_wh,
             available_wh * discharge_efficiency,
         )
         can_move = deliverable_wh > 0
@@ -411,6 +420,7 @@ def _partial_charge_candidates(
     previous_layer: dict[_State, _Node],
     slot: PriceSlot,
     settings: PlannerSettings,
+    limits: _SlotLimits,
     minimum_step: int,
     maximum_step: int,
 ) -> Iterator[tuple[_State, _Node]]:
@@ -428,9 +438,8 @@ def _partial_charge_candidates(
     ):
         return
     step_wh = settings.energy_step_wh
-    efficiency = sqrt(settings.round_trip_efficiency)
-    load_power_w = max(0.0, slot.expected_load_wh) / slot.hours
-    budget_wh = max(0.0, settings.charge_power_w - load_power_w) * slot.hours * efficiency
+    efficiency = limits.efficiency
+    budget_wh = limits.charge_input_wh * efficiency
     budget_steps = floor(budget_wh / step_wh + 1e-9)
     if budget_steps <= 0:
         return
@@ -488,7 +497,7 @@ def _partial_charge_candidates(
             continue
         state = window[0][1]
         result = _slot_transition(
-            state, Action.CHARGE, slot, settings, minimum_step, endpoint
+            state, Action.CHARGE, slot, settings, limits, minimum_step, endpoint
         )
         if result is None:
             continue
@@ -604,6 +613,12 @@ def optimize(
             interval_maximum_step = int(
                 settings.capacity_wh * committed_slot.charge_target_soc / 100 // step_wh
             )
+        limits = _SlotLimits.from_slot(slot, settings)
+        slot_actions = tuple(
+            action for action in (Action.GRID, Action.BATTERY, Action.CHARGE)
+            if (settings.charge_enabled or action is not Action.CHARGE)
+            and (current_discharge_enabled or slot_index != 0 or action is not Action.BATTERY)
+        )
         for state in sorted(
             previous_layer,
             key=lambda item: (
@@ -612,14 +627,7 @@ def optimize(
             ),
         ):
             node = previous_layer[state]
-            actions = tuple(
-                action for action in _allowed_actions()
-                if settings.charge_enabled or action is not Action.CHARGE
-            )
-            actions = tuple(
-                action for action in actions
-                if current_discharge_enabled or slot_index != 0 or action is not Action.BATTERY
-            )
+            actions = slot_actions
             continuing_action = state.action
             if slot_index == 0 and committed_slot is not None:
                 continuing_action = committed_slot.action
@@ -636,6 +644,7 @@ def optimize(
                     continuing_action,
                     slot,
                     settings,
+                    limits,
                     minimum_step,
                     interval_maximum_step,
                     allow_substep_continuation=True,
@@ -651,6 +660,7 @@ def optimize(
                     action,
                     slot,
                     settings,
+                    limits,
                     minimum_step,
                     interval_maximum_step,
                     allow_substep_continuation=(
@@ -675,25 +685,13 @@ def optimize(
                     action,
                 )
                 existing = layer.get(next_state)
-                candidate_key = (
-                    # Keep floating accumulation noise from discarding the
-                    # lower-throughput path before the final economic tie.
-                    round(candidate.cost, 12),
-                    candidate.throughput_wh,
-                    next_state.action.value,
-                )
-                if existing is None:
+                # Ignore accumulation noise before breaking economic ties by throughput.
+                if existing is None or (
+                    round(candidate.cost, 12), candidate.throughput_wh
+                ) < (round(existing.cost, 12), existing.throughput_wh):
                     layer[next_state] = candidate
-                else:
-                    existing_key = (
-                        round(existing.cost, 12),
-                        existing.throughput_wh,
-                        next_state.action.value,
-                    )
-                    if candidate_key < existing_key:
-                        layer[next_state] = candidate
         for next_state, candidate in _partial_charge_candidates(
-            partial_charge_predecessors, previous_layer, slot, settings,
+            partial_charge_predecessors, previous_layer, slot, settings, limits,
             minimum_step, interval_maximum_step,
         ):
             existing = layer.get(next_state)

@@ -242,3 +242,31 @@ def test_meter_reports_arriving_during_tcp_reads_are_fresh_measurements():
         assert observed_at >= hass.states.get("sensor.phase_l1").last_updated
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("meter", "qualified", "expected"), [
+    (False, False, "not_configured"), (True, False, "learning"), (True, True, "ready"),
+])
+def test_direct_learning_tracks_only_supported_measurements(meter, qualified, expected):
+    from house_battery.sensor import SENSORS, FbpBatteryLearningSensor, FbpValueSensor
+
+    async def scenario():
+        coord, _, _, _ = await coordinator()
+        if meter:
+            coord.entry.options[CONF_EFFICIENCY_GRID_POWER] = "sensor.phase"
+            coord.runtime.measured_efficiency = QualifiedMeasurement(qualified=qualified)
+        data = await coord._async_update_data()
+        coord.async_set_updated_data(data)
+        sensor = FbpBatteryLearningSensor(coord)
+        assert sensor.native_value == expected
+        assert sensor.extra_state_attributes["capacity_learning_supported"] is False
+        assert sensor.extra_state_attributes["efficiency_learning_supported"] == meter
+        effective = FbpValueSensor(coord, next(item for item in SENSORS if item.key == "planning_efficiency_pct"))
+        assert effective.entity_registry_enabled_default == meter
+        assert effective.native_value == (72 if qualified else 85)
+        assert effective.extra_state_attributes["source"] == (
+            "matched_soc_grid_meter" if qualified else "configured_fallback"
+        )
+        assert data["price_spread_dkk_per_kwh"] == 3
+
+    asyncio.run(scenario())

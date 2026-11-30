@@ -44,6 +44,13 @@ class IntervalAccumulator:
     action: str = Action.SAFE.value
     grid_sign: float = 1.0
 
+    # Older open intervals lack per-sample tariff costs. Their energy remains
+    # valid, while the first partially upgraded interval withholds bill savings.
+    priced_flow_seconds: float = 0.0
+    baseline_cost_dkk: float = 0.0
+    import_cost_dkk: float = 0.0
+    flow_discharge_wh: float = 0.0
+
     def as_dict(self) -> dict[str, Any]:
         """Keep a partly observed interval durable across coordinator reloads."""
         result = asdict(self)
@@ -96,6 +103,11 @@ class IntervalAccumulator:
             import_w, export_w = normalize_grid_flow(grid_power_w, grid_sign)
             self.grid_import_wh += max(0.0, import_w) * hours
             self.grid_export_wh += max(0.0, export_w) * hours
+            self.flow_discharge_wh += max(0.0, discharge_w) * hours
+            if price is not None and isfinite(price):
+                self.priced_flow_seconds += seconds
+                self.baseline_cost_dkk += max(0.0, load_w) * hours / 1000 * price
+                self.import_cost_dkk += import_w * hours / 1000 * price
         self.battery_seconds += seconds
         self.battery_samples += 1
         self.charge_wh += max(0.0, charge_w) * hours
@@ -189,6 +201,7 @@ class EnergyLedger:
             "good"
             if (
                 coverage >= 0.75 and accumulator.flow_samples >= 2 and price is not None
+                and accumulator.priced_flow_seconds >= accumulator.flow_seconds - 1e-6
             )
             else "incomplete"
         )
@@ -204,13 +217,13 @@ class EnergyLedger:
         charge_kwh = accumulator.charge_wh / 1000
         discharge_kwh = accumulator.discharge_wh / 1000
         degradation = discharge_kwh * degradation_cost
-        baseline = load_kwh * price if price is not None and quality == "good" else None
+        baseline = accumulator.baseline_cost_dkk if quality == "good" else None
         # Export is reported, never credited: we do not value exported energy as
         # avoided import (there is no export contract to settle against), so it
         # must not reduce the measured import cost.
-        actual = import_kwh * price if price is not None and quality == "good" else None
+        actual = accumulator.import_cost_dkk if quality == "good" else None
         savings = (
-            baseline - actual - degradation
+            baseline - actual - accumulator.flow_discharge_wh / 1000 * degradation_cost
             if baseline is not None and actual is not None
             else None
         )

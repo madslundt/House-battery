@@ -18,14 +18,13 @@ from house_battery.config_flow import _direct_schema, _schema
 from house_battery.const import (
     CONF_BATTERY_CHARGE_POWER,
     CONF_BATTERY_DISCHARGE_POWER,
+    CONF_CHARGE_POWER_CONTROL,
     CONF_COMMISSIONED,
     CONF_DEVICE_TYPE,
-    DEVICE_ECOFLOW,
     CONF_ECOFLOW_AC_PORT_SWITCH,
     CONF_ECOFLOW_CAPACITY_KWH,
     CONF_ECOFLOW_CHARGE_POWER_W,
     CONF_ECOFLOW_DISCHARGE_POWER_W,
-    CONF_CHARGE_POWER_CONTROL,
     CONF_GRID_AVAILABLE,
     CONF_GRID_IMPORT_POWER,
     CONF_GRID_ISOLATION_SWITCH,
@@ -35,6 +34,7 @@ from house_battery.const import (
     CONF_OPERATING_MODE,
     CONF_PRICE_ENTITIES,
     CONF_SOC,
+    DEVICE_ECOFLOW,
     DIRECT_LOAD_SOURCE,
 )
 from house_battery.coordinator import Fbp1200Coordinator

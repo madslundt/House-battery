@@ -6,6 +6,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     CONF_ACCOUNTING_LOAD_POWER,
+    CONF_EFFICIENCY_GRID_POWER,
     CONF_GRID_IMPORT_POWER,
     CONF_PRICE_ENTITIES,
     CONF_PRICE_FORECAST_ENTITIES,
@@ -33,6 +34,7 @@ DEFAULT_ENTITY_KEYS = frozenset(
         "actual_battery_history",
         "planned_load_power",
         "load_learning_confidence_pct",
+        "planning_efficiency_pct",
         "today_charge_kwh",
         "today_discharge_kwh",
         "today_battery_net_savings_dkk",
@@ -68,6 +70,8 @@ def enabled_by_default(key: str, config: dict[str, Any], *, direct_local: bool) 
         return False
     if key in {"grid_import_power_w", "grid_export_power_w", "export_safety_fault"}:
         return bool(config.get(CONF_GRID_IMPORT_POWER))
+    if key == "planning_efficiency_pct":
+        return bool(config.get(CONF_EFFICIENCY_GRID_POWER))
     if key == "external_price_forecast":
         return bool(
             config.get(CONF_PRICE_ENTITIES) or config.get(

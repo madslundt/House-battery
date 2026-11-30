@@ -13,6 +13,28 @@ _GRID_AVAILABLE = {"1", "on", "available", "grid", "on_grid", "connected", "true
 _GRID_UNAVAILABLE = {"0", "off", "no_grid", "disconnected", "false"}
 
 
+def known_price_opportunity(
+    slots: Iterable[PriceSlot], settings: PlannerSettings,
+) -> dict[str, float | int | None]:
+    """Describe the confirmed tariff range and best buy-before-use margin."""
+    prices = [slot.price for slot in slots if slot.source == "known"]
+    best_margin = buy = sell = None
+    if prices:
+        lowest = prices[0]
+        for price in prices[1:]:
+            margin = price - lowest / settings.round_trip_efficiency - settings.degradation_cost_dkk_per_kwh
+            if best_margin is None or margin > best_margin:
+                best_margin, buy, sell = margin, lowest, price
+            lowest = min(lowest, price)
+    return {
+        "price_spread_dkk_per_kwh": max(prices) - min(prices) if prices else None,
+        "effective_margin_dkk_per_kwh": best_margin,
+        "extra_storage_known_slot_count": len(prices),
+        "extra_storage_charge_price_dkk_per_kwh": buy,
+        "extra_storage_discharge_price_dkk_per_kwh": sell,
+    }
+
+
 def historical_storage_value(
     slots: list[PriceSlot], *, low: float | None, high: float | None, settings: PlannerSettings,
 ) -> float:

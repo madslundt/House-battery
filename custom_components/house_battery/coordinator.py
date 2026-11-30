@@ -129,6 +129,7 @@ from .policy import (
     apply_storage_policy,
     has_forecast_backed_movement,
     historical_storage_value,
+    known_price_opportunity,
     parse_grid_available,
     relative_storage_value,
     select_opportunistic_plan,
@@ -180,6 +181,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._price_timer_cancel: Callable[[], None] | None = None
         self._price_timer_at: datetime | None = None
         self._last_price_slots: list[PriceSlot] = []
+        self._known_price_horizon: list[PriceSlot] = []
         self._forecast_slot_count = 0
         self._forecast_used_slot_count = 0
         self._forecast_source: str | None = None
@@ -228,6 +230,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._observed_local_mode: str | None = None
         self._startup_control_gate_reason: str | None = None
         self._planning_revision = 0
+        self._market_revision = 0
         self._safe_request_id = 0
         self._refresh_lock = asyncio.Lock()
         self._unloading = False
@@ -381,6 +384,11 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if price_input(old) == price_input(new):
             return
+        self._request_market_refresh()
+
+    @callback
+    def _request_market_refresh(self) -> None:
+        self._market_revision += 1
         self._planning_revision += 1
         self.hass.async_create_task(self.async_request_refresh())
 
@@ -414,8 +422,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._price_timer_at = None
             self._price_timer_cancel = None
             if not self._unloading:
-                self._planning_revision += 1
-                self.hass.async_create_task(self.async_request_refresh())
+                self._request_market_refresh()
 
         self._price_timer_cancel = async_track_point_in_utc_time(self.hass, refresh, boundary)
 
@@ -639,6 +646,9 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             known_rows.extend(extract_rows(attributes))
         known_slots = normalize_price_rows(known_rows)
+        self._known_price_horizon = future_price_slots(known_slots, now)
+        if self._known_price_horizon and self._known_price_horizon[0].start > now:
+            self._known_price_horizon = []
         # Learn only elapsed, confirmed import prices in this installation's
         # units and tariff basis. Compatible retained history can warm-start it.
         # Keep missing feeds in the scope during temporary outages; metadata
@@ -1023,10 +1033,18 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
         return total
 
+    @property
+    def _balanced_learning_supported(self) -> bool:
+        return not self.is_direct_local and bool(self.config.get(CONF_GRID_IMPORT_POWER))
+
+    @property
+    def _learned_capacity_wh(self) -> float | None:
+        return self.runtime.battery_learner.learned_capacity_wh if self._balanced_learning_supported else None
+
     def _settings(self) -> PlannerSettings:
         values = self.runtime.settings
         capacity = (
-            self.runtime.battery_learner.learned_capacity_wh
+            self._learned_capacity_wh
             or values["capacity_kwh"] * 1000
         )
         efficiency, _ = self._planning_efficiency()
@@ -1140,7 +1158,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return measured / 100, "matched_soc_grid_meter"
             # A newly bound meter must not silently use incompatible legacy
             # learning while its independent evidence is still qualifying.
-        elif learned := self.runtime.battery_learner.learned_efficiency:
+        elif self._balanced_learning_supported and (learned := self.runtime.battery_learner.learned_efficiency):
             return learned, "legacy_balanced_flow"
         return self.runtime.settings["round_trip_efficiency"] / 100, "configured_fallback"
 
@@ -1536,7 +1554,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         await self.async_request_refresh()
 
-    async def _async_update_data_locked(self) -> dict[str, Any]:
+    async def _async_update_data_locked(self, *, retry_market: bool = True) -> dict[str, Any]:
         now = datetime.now(UTC)
         self._economic_plan_reused = False
         self.runtime.prune(now)
@@ -1599,6 +1617,8 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             problems.extend(direct_control_problems)
         soc = self._float(CONF_SOC)
         self.power_flow = self._power_flow()
+        revision = self._planning_revision
+        market_revision = self._market_revision
         slots = self._price_slots(now)
         self._last_price_slots = slots
         self._schedule_price_refresh(slots, now)
@@ -1703,7 +1723,9 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             soc,
             battery_charge_power_w=actual_charge_power,
             battery_discharge_power_w=actual_discharge_power,
-            battery_learning_enabled=not self.is_direct_local,
+            battery_learning_enabled=self._balanced_learning_supported,
+            tariff_start=(current_price_slot.tariff_start or current_price_slot.start) if current_price_slot else None,
+            tariff_end=current_price_slot.end if current_price_slot else None,
         )
 
         # The grid meter is the authoritative zero-export safety signal. Export
@@ -1840,7 +1862,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                             else math.ceil(committed_slot.soc_end),
                         ),
                     )
-                revision = self._planning_revision
                 current_discharge_allowed = settings.control_capabilities.discharge_load_feasible(
                     settings.discharge_power_w, self._load_power()
                 )
@@ -1907,8 +1928,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                 if self._unloading:
                     return self.data or {}
-                if revision != self._planning_revision:
-                    raise ValueError("Planning inputs changed; awaiting a fresh plan")
                 latest_grid = self._grid_available()
                 latest_problems = get_health_problems(
                     self.hass, self.config, datetime.now(UTC)
@@ -1917,10 +1936,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                     grid_available = latest_grid
                     problems.extend(p for p in latest_problems if p not in problems)
                     raise ValueError("Physical inputs changed while planning")
-                self._economic_plan_key = economic_key
-                self._economic_decision = storage_decision
-                if not self._economic_plan_reused:
-                    self._economic_plan_last_trigger = plan_trigger
                 # A meter can remain healthy while changing from import to
                 # export during the worker calculation. Reapply that safety
                 # signal immediately before publishing/commanding its result.
@@ -1939,6 +1954,18 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                             close_replay()
                             await self.store.save(self.runtime)
                             raise ValueError("Grid export detected while planning; control paused")
+                changes = self._planning_revision - revision
+                expired = current_price_slot is not None and datetime.now(UTC) >= current_price_slot.end
+                if changes or expired:
+                    # A price publication or tariff boundary can arrive during the solve.
+                    # Discard its result and take fresh physical readings before any write.
+                    if retry_market and changes == self._market_revision - market_revision:
+                        return await self._async_update_data_locked(retry_market=False)
+                    raise ValueError("Planning inputs changed; awaiting a fresh plan")
+                self._economic_plan_key = economic_key
+                self._economic_decision = storage_decision
+                if not self._economic_plan_reused:
+                    self._economic_plan_last_trigger = plan_trigger
                 latest_soc = self._float(CONF_SOC)
                 if (
                     latest_soc is not None
@@ -2259,7 +2286,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             if capacity_kwh
             else 0
         )
-        learned_capacity = self.runtime.battery_learner.learned_capacity_wh
+        learned_capacity = self._learned_capacity_wh
         if learned_capacity:
             degradation_pct = max(
                 0.0, 100 * (1 - learned_capacity / (nominal_capacity_kwh * 1000))
@@ -2483,16 +2510,9 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             "equivalent_full_cycles": equivalent_cycles,
             "estimated_degradation_pct": degradation_pct,
             "estimated_remaining_capacity_pct": 100 - degradation_pct,
-            "learned_capacity_kwh": (
-                self.runtime.battery_learner.learned_capacity_wh / 1000
-                if self.runtime.battery_learner.learned_capacity_wh
-                else None
-            ),
+            "learned_capacity_kwh": learned_capacity / 1000 if learned_capacity else None,
             "learned_efficiency_pct": (
-                round_trip_summary.get("planning_efficiency_pct")
-                if self.config.get(CONF_EFFICIENCY_GRID_POWER)
-                else self.runtime.battery_learner.learned_efficiency * 100
-                if self.runtime.battery_learner.learned_efficiency else None
+                planning_efficiency * 100 if planning_efficiency_source != "configured_fallback" else None
             ),
             "planning_efficiency_pct": planning_efficiency * 100,
             "planning_efficiency_source": planning_efficiency_source,
@@ -2563,18 +2583,19 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             "price_forecast_within_uncertainty_pct": (
                 primary_accuracy.within_uncertainty_pct if primary_accuracy else None
             ),
-            "capacity_learning_samples": len(
-                self.runtime.battery_learner.capacity_samples_wh
+            "capacity_learning_supported": self._balanced_learning_supported,
+            "capacity_learning_samples": (
+                len(self.runtime.battery_learner.capacity_samples_wh) if self._balanced_learning_supported else 0
             ),
-            "capacity_learning_ready": self.runtime.battery_learner.capacity_ready,
-            "efficiency_learning_samples": len(
-                self.runtime.battery_learner.efficiency_samples
-            ) if not self.config.get(CONF_EFFICIENCY_GRID_POWER) else round_trip_summary.get("sample_count", 0),
-            "efficiency_learning_ready": (
-                planning_efficiency_source == "matched_soc_grid_meter"
-                if self.config.get(CONF_EFFICIENCY_GRID_POWER)
-                else self.runtime.battery_learner.efficiency_ready
+            "capacity_learning_ready": learned_capacity is not None,
+            "efficiency_learning_supported": (
+                bool(self.config.get(CONF_EFFICIENCY_GRID_POWER)) or self._balanced_learning_supported
             ),
+            "efficiency_learning_samples": (
+                round_trip_summary.get("sample_count", 0) if self.config.get(CONF_EFFICIENCY_GRID_POWER)
+                else len(self.runtime.battery_learner.efficiency_samples) if self._balanced_learning_supported else 0
+            ),
+            "efficiency_learning_ready": planning_efficiency_source != "configured_fallback",
             "scheduled_load_count": len(self.runtime.scheduled_loads),
             "recent_decisions": self.runtime.decisions[-20:],
             "health_problems": reported_health_problems,
@@ -2582,6 +2603,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             "consecutive_command_failures": self._consecutive_command_failures,
             "last_refresh": now.isoformat(),
         }
+        data.update(known_price_opportunity(self._known_price_horizon, runtime_settings))
         data.update(plan_economics(self.plan, runtime_settings))
         data["battery_sizing"] = self._battery_sizing_status(
             local_now, runtime_settings, round_trip_summary,
