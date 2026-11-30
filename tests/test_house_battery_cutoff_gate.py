@@ -343,6 +343,41 @@ def test_unverified_discharge_still_exits_at_reserve_soc():
     asyncio.run(scenario())
 
 
+def test_implausible_soc_is_retried_during_the_same_refresh(monkeypatch):
+    import house_battery.coordinator as coordinator_module
+
+    now = datetime(2026, 11, 30, 13, 44, 14, tzinfo=UTC)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    async def scenario():
+        coord, client, hass, timeline = await coordinator(now=now)
+        accepted = replace(await client.async_snapshot(), soc=38)
+        coord._local_telemetry_validator.validate(accepted, now - timedelta(seconds=71))
+        frames = iter([replace(accepted, soc=0, discharge_power_w=0), accepted])
+
+        async def snapshot():
+            return next(frames)
+
+        client.async_snapshot = snapshot
+        status = await coord._async_update_data()
+
+        assert status["system_state"] == "ACTIVE"
+        assert status["soc"] == 38
+        assert status["battery_output_power_w"] == 200
+        assert status["local_tcp_recovery_started_at"] is None
+        assert hass.states.get("switch.grid_input").state == "off"
+        assert "turn_on" not in timeline
+        assert client.calls == [("limits", 20, 90), ("mode", "Discharge", 200)]
+        assert next(frames, None) is None
+
+    monkeypatch.setattr(coordinator_module, "datetime", FrozenDatetime)
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("override", ["auto", "battery"])
 @pytest.mark.parametrize("reserve_soc,soc", [(20, 19), (20, 20), (10, 0), (10, 10)])
 def test_reserve_soc_cuts_published_discharge_plan_immediately(

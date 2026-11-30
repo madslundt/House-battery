@@ -709,17 +709,20 @@ def test_telemetry_validator_rejects_false_zero_and_implausible_soc_changes() ->
     accepted = FbpLocalSnapshot(50, 0, None, 0, 0, {"Storage_list": [{}]})
 
     assert validator.validate(accepted, now) is None
-    assert "zero" in validator.validate(
+    zero = validator.validate(
         FbpLocalSnapshot(0, 0, None, 0, 500, {"Storage_list": [{}]}),
         now + timedelta(minutes=1),
     )
-    assert "implausible" in validator.validate(
+    assert zero is not None and zero.retryable and "zero" in zero.reason
+    jump = validator.validate(
         FbpLocalSnapshot(90, 0, None, 0, 0, {"Storage_list": [{}]}),
         now + timedelta(minutes=1),
     )
+    assert jump is not None and jump.retryable and "implausible" in jump.reason
 
 
-def test_telemetry_validator_rejects_transiently_missing_stack_units() -> None:
+@pytest.mark.parametrize("soc", [50, 0])
+def test_telemetry_validator_rejects_transiently_missing_stack_units(soc: int) -> None:
     validator = FbpTelemetryValidator()
     now = datetime(2026, 9, 20, tzinfo=UTC)
     assert (
@@ -729,7 +732,9 @@ def test_telemetry_validator_rejects_transiently_missing_stack_units() -> None:
         is None
     )
 
-    assert "lost" in validator.validate(
-        FbpLocalSnapshot(50, 0, None, 0, 0, {"Storage_list": [{}]}),
+    missing_unit = validator.validate(
+        FbpLocalSnapshot(soc, 0, None, 0, 200, {"Storage_list": [{}]}),
         now + timedelta(minutes=1),
     )
+    assert missing_unit is not None and not missing_unit.retryable
+    assert "lost" in missing_unit.reason

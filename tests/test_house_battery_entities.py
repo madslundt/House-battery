@@ -147,18 +147,17 @@ def test_local_load_diagnostics_report_inconsistent_totals() -> None:
 
 
 def test_battery_activity_uses_physical_power_not_configured_mode() -> None:
-    sensor = SimpleNamespace(
-        coordinator=SimpleNamespace(
-            data={
-                "observed_action": "battery",
-                "battery_charge_power_w": 0,
-                "battery_output_power_w": 0,
-            }
-        )
-    )
+    sensor = FbpModeSensor(SimpleNamespace(
+        config={}, entry=SimpleNamespace(entry_id="battery"), device_info={},
+        data={
+            "observed_action": "battery",
+            "battery_charge_power_w": 0,
+            "battery_output_power_w": 0,
+        },
+    ))
 
-    assert FbpModeSensor.native_value.fget(sensor) == "idle"
-    assert "current_decision" not in FbpModeSensor.extra_state_attributes.fget(sensor)
+    assert sensor.native_value == "idle"
+    assert "current_decision" not in sensor.extra_state_attributes
 
 
 def test_current_plan_slot_exposes_auditable_planner_inputs() -> None:

@@ -162,6 +162,12 @@ class FbpLocalSnapshot:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class FbpTelemetryRejection:
+    reason: str
+    retryable: bool = False
+
+
 class FbpTelemetryValidator:
     """Reject telemetry that is demonstrably incompatible with battery physics.
 
@@ -176,32 +182,41 @@ class FbpTelemetryValidator:
         self._last_accepted: FbpLocalSnapshot | None = None
         self._last_accepted_at: datetime | None = None
 
-    def validate(self, snapshot: FbpLocalSnapshot, now: datetime) -> str | None:
+    def validate(
+        self, snapshot: FbpLocalSnapshot, now: datetime
+    ) -> FbpTelemetryRejection | None:
         if self._first_seen_at is None:
             self._first_seen_at = now
 
-        active_power = max(snapshot.charge_power_w, snapshot.discharge_power_w)
-        if snapshot.soc == 0 and active_power > _ACTIVE_POWER_W:
-            return "SOC is zero while the battery reports active power"
-        if (
-            snapshot.soc == 0
-            and self._last_accepted is None
-            and (now - self._first_seen_at).total_seconds() < _SOC_ZERO_WARMUP_SECONDS
-        ):
-            return "initial zero SOC is awaiting a confirming frame"
-
         previous = self._last_accepted
         previous_at = self._last_accepted_at
+        if previous is not None:
+            previous_units = _storage_units(previous.raw)
+            if previous_units and len(_storage_units(snapshot.raw)) < len(previous_units):
+                return FbpTelemetryRejection("Storage_list lost one or more battery units")
+
+        active_power = max(snapshot.charge_power_w, snapshot.discharge_power_w)
+        if snapshot.soc == 0 and active_power > _ACTIVE_POWER_W:
+            return FbpTelemetryRejection(
+                "SOC is zero while the battery reports active power",
+                retryable=previous is not None,
+            )
+        if (
+            snapshot.soc == 0
+            and previous is None
+            and (now - self._first_seen_at).total_seconds() < _SOC_ZERO_WARMUP_SECONDS
+        ):
+            return FbpTelemetryRejection("initial zero SOC is awaiting a confirming frame")
+
         if previous is not None and previous_at is not None:
             elapsed_seconds = (now - previous_at).total_seconds()
             if elapsed_seconds >= 1:
                 rate = abs(snapshot.soc - previous.soc) / (elapsed_seconds / 60)
                 if rate > _MAX_SOC_CHANGE_PER_MINUTE:
-                    return f"SOC changed at an implausible {rate:.1f}% per minute"
-            previous_units = _storage_units(previous.raw)
-            current_units = _storage_units(snapshot.raw)
-            if previous_units and len(current_units) < len(previous_units):
-                return "Storage_list lost one or more battery units"
+                    return FbpTelemetryRejection(
+                        f"SOC changed at an implausible {rate:.1f}% per minute",
+                        retryable=True,
+                    )
 
         self._last_accepted = snapshot
         self._last_accepted_at = now

@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.components.recorder.db_schema import StateAttributes
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.helpers.entity import EntityPlatformState
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "custom_components"))
 
@@ -27,7 +29,7 @@ from house_battery.diagnostics import async_get_config_entry_diagnostics
 from house_battery.entity import enabled_by_default
 from house_battery.number import FbpSettingNumber
 from house_battery.select import FbpOperatingModeSelect
-from house_battery.sensor import SENSORS, FbpPlanSensor, FbpValueSensor
+from house_battery.sensor import SENSORS, FbpModeSensor, FbpPlanSensor, FbpValueSensor
 from house_battery.switch import FbpAutomaticControlSwitch, FbpExternalForecastSwitch
 
 
@@ -39,6 +41,72 @@ def _entity_coordinator(config: dict | None = None) -> SimpleNamespace:
         data={},
         device_info={},
     )
+
+
+@pytest.mark.parametrize("direct_local", [True, False])
+def test_battery_activity_holds_its_home_assistant_state_during_unknown_telemetry(
+    monkeypatch, direct_local: bool
+) -> None:
+    async def scenario() -> None:
+        hass = HomeAssistant("/tmp")
+        coordinator = DataUpdateCoordinator(
+            hass, logging.getLogger(__name__), config_entry=None, name="battery"
+        )
+        metadata = _entity_coordinator()
+        coordinator.config, coordinator.entry = metadata.config, metadata.entry
+        coordinator.device_info = metadata.device_info
+        missing = {"direct_local": direct_local, "local_connected": False}
+        discharging = {
+            "direct_local": direct_local,
+            "local_connected": True,
+            "battery_charge_power_w": 0,
+            "battery_output_power_w": 250,
+        }
+        cancel = Mock()
+        call_later = Mock(return_value=cancel)
+        monkeypatch.setattr("house_battery.sensor.async_call_later", call_later, raising=False)
+
+        coordinator.async_set_updated_data(missing)
+        sensor = FbpModeSensor(coordinator)
+        sensor.hass = hass
+        sensor.entity_id = "sensor.battery_activity"
+        sensor.platform = SimpleNamespace(platform_name="sensor", config_entry=None)
+        sensor._platform_state = EntityPlatformState.ADDED
+        await sensor.async_internal_added_to_hass()
+        await sensor.async_added_to_hass()
+        sensor.async_write_ha_state()
+        assert hass.states.get(sensor.entity_id).state == "unknown"
+        call_later.assert_not_called()
+
+        coordinator.async_set_updated_data(discharging)
+        assert hass.states.get(sensor.entity_id).state == "discharging"
+        coordinator.async_set_updated_data(missing)
+        assert hass.states.get(sensor.entity_id).state == "discharging"
+        coordinator.async_set_updated_data(missing)
+        assert hass.states.get(sensor.entity_id).state == "discharging"
+        call_later.assert_called_once()
+        assert call_later.call_args.args[:2] == (hass, timedelta(minutes=2))
+
+        coordinator.async_set_updated_data(discharging)
+        cancel.assert_called_once()
+        assert hass.states.get(sensor.entity_id).state == "discharging"
+
+        coordinator.async_set_updated_data(missing)
+        assert call_later.call_count == 2
+        expire = call_later.call_args.args[2]
+        expire(datetime.now(UTC))
+        assert hass.states.get(sensor.entity_id).state == "unknown"
+        coordinator.async_set_updated_data(missing)
+        assert call_later.call_count == 2
+
+        coordinator.async_set_updated_data({**discharging, "battery_output_power_w": 0})
+        assert hass.states.get(sensor.entity_id).state == "idle"
+        coordinator.async_set_updated_data(missing)
+        assert hass.states.get(sensor.entity_id).state == "idle"
+        await sensor.async_remove()
+        assert cancel.call_count == 2
+
+    asyncio.run(scenario())
 
 
 def test_diagnostics_reports_loaded_version_and_redacts_sensitive_values(monkeypatch):

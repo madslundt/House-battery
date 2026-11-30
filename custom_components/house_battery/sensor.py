@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, ClassVar, Literal
 
 from homeassistant.components.sensor import (
@@ -13,10 +14,11 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfEnergy, UnitOfPower, UnitOfTime
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 
 from .const import DOMAIN
 from .coordinator import Fbp1200Coordinator
@@ -597,13 +599,45 @@ def _battery_activity(data: dict[str, Any]) -> str | None:
 class FbpModeSensor(Fbp1200Entity, SensorEntity):
     _attr_name = "Battery activity"
     _attr_icon = "mdi:battery-sync"
+    _unknown_grace = timedelta(minutes=2)
 
     def __init__(self, coordinator: Fbp1200Coordinator) -> None:
         super().__init__(coordinator, "battery_mode")
+        self._activity = _battery_activity(coordinator.data or {})
+        self._cancel_unknown_timer: Callable[[], None] | None = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._activity = _battery_activity(self.coordinator.data or {})
+        self.async_on_remove(self._cancel_unknown_grace)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        activity = _battery_activity(self.coordinator.data)
+        if activity is not None:
+            self._cancel_unknown_grace()
+            self._activity = activity
+        elif self._activity is not None and self._cancel_unknown_timer is None:
+            self._cancel_unknown_timer = async_call_later(
+                self.hass, self._unknown_grace, self._expire_unknown_grace
+            )
+        super()._handle_coordinator_update()
+
+    @callback
+    def _cancel_unknown_grace(self) -> None:
+        if self._cancel_unknown_timer is not None:
+            self._cancel_unknown_timer()
+            self._cancel_unknown_timer = None
+
+    @callback
+    def _expire_unknown_grace(self, _: datetime) -> None:
+        self._cancel_unknown_timer = None
+        self._activity = None
+        self.async_write_ha_state()
 
     @property
     def native_value(self) -> str | None:
-        return _battery_activity(self.coordinator.data)
+        return self._activity
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

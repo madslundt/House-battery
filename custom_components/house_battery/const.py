@@ -153,11 +153,9 @@ TELEMETRY_STALE_AFTER = timedelta(minutes=5)
 # Forecasts remain optional and must be fresh; this conservative, fixed policy
 # avoids exposing a tuning knob that can accidentally accept obsolete prices.
 FORECAST_MAX_AGE = timedelta(minutes=180)
-# A PS240/FBP1200 may briefly disappear while it renews its local network
-# session. During this bounded window the coordinator pauses writes but keeps
-# the user's automatic-control authorization intact. Invalid telemetry and
-# other health failures still fail safe immediately, then resume automatically
-# once their inputs are valid again.
+# A PS240/FBP1200 can briefly lose its TCP session or return a spurious SOC.
+# During recovery the coordinator pauses automatic writes and keeps their
+# authorization intact. Independent safety failures still take priority.
 LOCAL_TCP_RECOVERY_GRACE = timedelta(minutes=2)
 RECOVERY_RELOAD_AFTER_FAILURES = 3
 RECOVERY_RELOAD_COOLDOWN = timedelta(minutes=15)

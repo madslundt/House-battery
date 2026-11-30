@@ -1607,22 +1607,33 @@ def test_direct_restart_preserves_control_until_fresh_telemetry_validates_it() -
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("interrupt", ["timeout", "fault", "outage", "pending_safe"])
-def test_transient_local_tcp_loss_leaves_controls_untouched(monkeypatch, interrupt) -> None:
+@pytest.mark.parametrize(
+    "interrupt", ["timeout", "fault", "outage", "pending_safe", "native_bounds"]
+)
+@pytest.mark.parametrize("failure", ["disconnect", "soc_spike"])
+def test_transient_local_tcp_loss_leaves_controls_untouched(
+    monkeypatch, interrupt, failure,
+) -> None:
     """Even frequent refreshes must not switch mains or reload during the grace."""
     import house_battery.coordinator as coordinator_module
 
     start = datetime(2026, 11, 3, 18, 18, 30, tzinfo=UTC)
     fixed_now = start
+    native_minimum = "20"
 
     class FrozenDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
             return fixed_now.astimezone(tz) if tz else fixed_now.replace(tzinfo=None)
 
-    class UnavailableClient:
+    class InterruptedClient:
         async def async_snapshot(self):
-            raise LocalProtocolError("temporary disconnect")
+            if failure == "disconnect":
+                raise LocalProtocolError("temporary disconnect")
+            return replace(_snapshot(0, 0, 250), soc=0)
+
+        async def async_read_controls(self):
+            return {"3023": native_minimum, "3024": "90"}
 
     async def scenario():
         from homeassistant.core import HomeAssistant
@@ -1634,7 +1645,10 @@ def test_transient_local_tcp_loss_leaves_controls_untouched(monkeypatch, interru
             CONF_GRID_ISOLATION_SWITCH: "switch.fbp_grid_input",
             "fault_entity": "binary_sensor.battery_fault",
         }))
-        coordinator.local_client = UnavailableClient()
+        coordinator.local_client = InterruptedClient()
+        coordinator._local_telemetry_validator.validate(
+            replace(_snapshot(0, 250, 250), soc=38), start - timedelta(seconds=71)
+        )
         coordinator.store = StaticStore(coordinator.runtime)
         coordinator.runtime.execution_enabled = True
         coordinator._startup_guard_passed = True
@@ -1653,12 +1667,14 @@ def test_transient_local_tcp_loss_leaves_controls_untouched(monkeypatch, interru
 
         coordinator.actuator.async_command = command
         coordinator.actuator.async_set_grid_isolation = isolation
-        nonlocal fixed_now
+        nonlocal fixed_now, native_minimum
         for elapsed in (0, 1, 30, 61, 75, 119):
             fixed_now = start + timedelta(seconds=elapsed)
             status = await coordinator._async_update_data()
             assert status["system_state"] == "RECOVERING"
             assert status["execution_enabled"]
+            assert status["soc"] is None
+            assert status["battery_output_power_w"] is None
             assert not writes, "a transient unknown state changed battery controls"
             assert not coordinator._recovery_reload_scheduled
         if interrupt == "fault":
@@ -1667,15 +1683,23 @@ def test_transient_local_tcp_loss_leaves_controls_untouched(monkeypatch, interru
             hass.states.async_set("binary_sensor.grid_available", "off")
         elif interrupt == "pending_safe":
             coordinator.runtime.pending_safe = True
+        elif interrupt == "native_bounds":
+            native_minimum = "100"
         else:
             fixed_now = start + timedelta(seconds=120)
         status = await coordinator._async_update_data()
+        if interrupt == "native_bounds" and failure == "disconnect":
+            assert status["system_state"] == "RECOVERING"
+            assert not writes
+            return
         assert status["system_state"] == (
             "OUTAGE" if interrupt == "outage" else
             "RECOVERING" if interrupt == "pending_safe" else "DEGRADED"
         )
         assert writes == ["inverter"]
-        assert coordinator._recovery_reload_scheduled == (interrupt == "timeout")
+        assert coordinator._recovery_reload_scheduled == (
+            interrupt == "timeout" and failure == "disconnect"
+        )
 
     monkeypatch.setattr(coordinator_module, "datetime", FrozenDatetime)
     asyncio.run(scenario())

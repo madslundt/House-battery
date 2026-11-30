@@ -1543,27 +1543,35 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         local_problem: str | None = None
         local_tcp_recovery_remaining: timedelta | None = None
         if self.local_client is not None:
+            retryable_local_problem = False
             try:
                 snapshot = await self.local_client.async_snapshot()
-                if problem := self._local_telemetry_validator.validate(snapshot, now):
+                rejection = self._local_telemetry_validator.validate(snapshot, now)
+                if rejection is not None and rejection.retryable:
+                    # A spurious SOC sample can clear on the next independent read.
+                    snapshot = await self.local_client.async_snapshot()
+                    rejection = self._local_telemetry_validator.validate(snapshot, now)
+                if rejection is not None:
                     self._local_snapshot = None
-                    local_problem = f"battery local TCP telemetry rejected: {problem}"
+                    local_problem = f"battery local TCP telemetry rejected: {rejection.reason}"
+                    retryable_local_problem = rejection.retryable
                 else:
                     self._local_snapshot = snapshot
                 self._local_controls = await self.local_client.async_read_controls()
                 self._observed_local_mode = operating_mode_from_controls(
                     self._local_controls
                 )
-                self._local_tcp_unavailable_since = None
                 self._consecutive_local_failures = 0
             except LocalProtocolError as exc:
                 self._local_snapshot = None
                 self._local_controls = {}
                 self._observed_local_mode = None
                 local_problem = f"battery local TCP unavailable: {exc}"
+                retryable_local_problem = True
+                self._consecutive_local_failures += 1
+            if retryable_local_problem:
                 if self._local_tcp_unavailable_since is None:
                     self._local_tcp_unavailable_since = now
-                self._consecutive_local_failures += 1
                 elapsed = now - self._local_tcp_unavailable_since
                 if elapsed < LOCAL_TCP_RECOVERY_GRACE:
                     local_tcp_recovery_remaining = LOCAL_TCP_RECOVERY_GRACE - elapsed
@@ -1571,6 +1579,8 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._schedule_recovery_reload(
                         "repeated local TCP telemetry/control failures"
                     )
+            else:
+                self._local_tcp_unavailable_since = None
         problems = get_health_problems(self.hass, self.config, now)
         local_tcp_recovering = local_tcp_recovery_remaining is not None
         if local_problem and not local_tcp_recovering:
@@ -1583,7 +1593,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         if (
             self.runtime.execution_enabled
             and self.is_direct_local
-            and not local_tcp_recovering
+            and (not local_tcp_recovering or self._local_controls)
         ):
             direct_control_problems = self._direct_soc_control_problems_from_snapshot()
             problems.extend(direct_control_problems)
@@ -1784,7 +1794,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             state = "RECOVERING"
             remaining_seconds = math.ceil(local_tcp_recovery_remaining.total_seconds())
             reason = (
-                "Battery local TCP is temporarily unavailable; automatic writes are "
+                "Battery local TCP data is temporarily unavailable; automatic writes are "
                 f"paused for up to {LOCAL_TCP_RECOVERY_GRACE.seconds // 60} minutes "
                 f"({remaining_seconds} seconds remaining): {local_problem}"
             )
