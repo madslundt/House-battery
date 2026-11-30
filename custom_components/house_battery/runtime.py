@@ -39,6 +39,7 @@ class RuntimeState:
     load_forecast_evidence: LoadForecastEvidence = field(default_factory=LoadForecastEvidence)
     replay_history: ReplayHistory = field(default_factory=ReplayHistory)
     battery_learner: BatteryLearner = field(default_factory=BatteryLearner)
+    battery_learner_source: str | None = None
     measured_efficiency: MatchedSocEfficiency = field(default_factory=MatchedSocEfficiency)
     ledger: EnergyLedger = field(default_factory=EnergyLedger)
     accounting_interval: IntervalAccumulator | None = None
@@ -161,6 +162,7 @@ class RuntimeState:
             "load_forecast_evidence": self.load_forecast_evidence.as_dict(),
             "replay_history": self.replay_history.as_storage_dict(),
             "battery_learner": self.battery_learner.as_dict(),
+            "battery_learner_source": self.battery_learner_source,
             "measured_efficiency": self.measured_efficiency.as_dict(),
             "ledger": self.ledger.as_dict(),
             "accounting_interval": (
@@ -265,6 +267,7 @@ class RuntimeState:
                 if isinstance(data.get("load_learner_source"), str)
                 else None
             ),
+            battery_learner_source=data.get("battery_learner_source"),
             battery_learner=(
                 BatteryLearner()
                 if is_legacy

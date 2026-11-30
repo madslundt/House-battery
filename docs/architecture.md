@@ -145,7 +145,7 @@ the raw power readings remain available in diagnostics. A separate canonical hou
 whole-house load measurement and grid meter are both available:
 
 - whole-house load power (from the optional accounting-load entity for
-  direct-local entries, or the configured load entity for legacy entries),
+  direct-local and EcoFlow entries, or the configured load entity for generic entity controls),
 - grid power (signed at the grid meter: positive import, negative export), and
 - the battery SOC.
 

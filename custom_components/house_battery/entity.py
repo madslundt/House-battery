@@ -6,11 +6,13 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     CONF_ACCOUNTING_LOAD_POWER,
+    CONF_DEVICE_TYPE,
     CONF_EFFICIENCY_GRID_POWER,
     CONF_GRID_IMPORT_POWER,
     CONF_PRICE_ENTITIES,
     CONF_PRICE_FORECAST_ENTITIES,
     CONF_PRICE_FORECAST_ENTITY,
+    DEVICE_ECOFLOW,
 )
 from .coordinator import Fbp1200Coordinator
 
@@ -79,7 +81,7 @@ def enabled_by_default(key: str, config: dict[str, Any], *, direct_local: bool) 
             )
         )
     if key in {"today_net_savings_dkk", "lifetime_net_savings_dkk"}:
-        return not direct_local or bool(
+        return (not direct_local and config.get(CONF_DEVICE_TYPE) != DEVICE_ECOFLOW) or bool(
             config.get(CONF_GRID_IMPORT_POWER)
             and config.get(CONF_ACCOUNTING_LOAD_POWER)
         )

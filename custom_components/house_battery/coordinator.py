@@ -91,7 +91,7 @@ from .forecast import (
 from .forecast_calibration import calibrate_forecast
 from .forecast_plan import build_forecast_plan
 from .health import fresh_numeric_value, get_health_problems
-from .learning import LoadLearner
+from .learning import BatteryLearner, LoadLearner
 from .local_tcp import (
     FbpLocalSnapshot,
     FbpLocalTcpClient,
@@ -278,6 +278,16 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_initialize(self) -> None:
         self.runtime = await self.store.load()
+        config = self.config
+        learning_source = repr((
+            config.get(CONF_DEVICE_TYPE), self._household_load_key,
+            config.get(self._household_load_key), config.get(CONF_GRID_IMPORT_POWER), config.get(CONF_SOC),
+        ))
+        old_source = self.runtime.battery_learner_source
+        if old_source != learning_source:
+            if old_source is not None or config.get(CONF_DEVICE_TYPE) == DEVICE_ECOFLOW:
+                self.runtime.battery_learner = BatteryLearner()
+            self.runtime.battery_learner_source = learning_source
         self.runtime.load_learner.configure_time_zone(
             dt_util.get_time_zone(self.hass.config.time_zone) or UTC
         )
@@ -496,32 +506,28 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             return self._load_power(default)
         return self._float(key, default)
 
-    def _power_flow(self) -> PowerFlowSnapshot | None:
-        """Build the canonical load-vs-grid flow for this refresh.
+    @property
+    def _household_load_key(self) -> str:
+        # Portable batteries report their outlet load. Whole-house import
+        # can only be balanced against an independent whole-house load.
+        if self.is_direct_local or self.config.get(CONF_DEVICE_TYPE) == DEVICE_ECOFLOW:
+            return CONF_ACCOUNTING_LOAD_POWER
+        return CONF_LOAD_POWER
 
-        Legacy HA-entity entries have measured load and grid inputs, so battery
-        flow can be inferred from their balance. Direct-local entries only have
-        a balanced household sample when independent whole-house load and grid
-        meter entities are both configured.
-        """
-        now = datetime.now(UTC)
-        # Balanced flow needs independent household measurements. The device's
-        # MeterTotalActivePower is not a whole-house grid meter.
-        if self.is_direct_local and (
-            not self.config.get(CONF_GRID_IMPORT_POWER)
-            or not self.config.get(CONF_ACCOUNTING_LOAD_POWER)
-        ):
+    @property
+    def _household_flow_configured(self) -> bool:
+        return bool(self.config.get(self._household_load_key) and self.config.get(CONF_GRID_IMPORT_POWER))
+
+    def _power_flow(self) -> PowerFlowSnapshot | None:
+        """Compare measurements at the same household boundary."""
+        if not self._household_flow_configured:
             return None
         soc = self._float(CONF_SOC)
         if soc is None:
             return None
         return derive_power_flow(
-            soc,
-            self._float(CONF_ACCOUNTING_LOAD_POWER)
-            if self.is_direct_local
-            else self._float(CONF_LOAD_POWER),
-            self._float(CONF_GRID_IMPORT_POWER),
-            timestamp=now,
+            soc, self._float(self._household_load_key), self._float(CONF_GRID_IMPORT_POWER),
+            timestamp=datetime.now(UTC),
         )
 
     def _measured_battery_power(
@@ -1035,7 +1041,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @property
     def _balanced_learning_supported(self) -> bool:
-        return not self.is_direct_local and bool(self.config.get(CONF_GRID_IMPORT_POWER))
+        return not self.is_direct_local and self._household_flow_configured
 
     @property
     def _learned_capacity_wh(self) -> float | None:
@@ -1137,7 +1143,14 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         source = self._efficiency_source()
         model.configure(source)
         if source:
-            return model.summary(now)
+            summary = model.summary(now)
+            if not self._delivery_confirmation_configured:
+                summary.update(
+                    status="not_configured", planning_efficiency_pct=None,
+                    collection_phase="awaiting_configuration",
+                    reason="Bind a grid isolation switch or both household load and grid power to confirm discharge",
+                )
+            return summary
         summary = self.runtime.actual_history.round_trip_summary(dt_util.as_local(now))
         summary.update({
             "method": "battery_telemetry_diagnostic",
@@ -1181,6 +1194,10 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
         return fresh_numeric_value(state, now)
 
+    @property
+    def _delivery_confirmation_configured(self) -> bool:
+        return bool(self.config.get(CONF_GRID_ISOLATION_SWITCH)) or self._household_flow_configured
+
     def _efficiency_activity(
         self, charge_w: float | None, discharge_w: float | None
     ) -> str:
@@ -1206,8 +1223,8 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             now = datetime.now(UTC)
             if self._efficiency_value(CONF_GRID_IMPORT_POWER, now, "W") is None:
                 return "unknown"
-            if self.is_direct_local and self._efficiency_value(
-                CONF_ACCOUNTING_LOAD_POWER, now, "W"
+            if self._efficiency_value(
+                self._household_load_key, now, "W"
             ) is None:
                 return "unknown"
             load = self._load_power()
@@ -1688,7 +1705,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         measurement_now = datetime.now(UTC)
         self.runtime.measured_efficiency.configure(self._efficiency_source())
         efficiency_should_save = False
-        if self.config.get(CONF_EFFICIENCY_GRID_POWER):
+        if self.config.get(CONF_EFFICIENCY_GRID_POWER) and self._delivery_confirmation_configured:
             efficiency_should_save = self.runtime.measured_efficiency.observe(
                 measurement_now,
                 soc=soc if self.is_direct_local else self._efficiency_value(CONF_SOC, measurement_now),
@@ -1733,18 +1750,8 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         # while automatic control is enabled fails the optimizer safe and
         # disables writes. The hysteresis between ``FLOW_NOISE_FLOOR_W`` and
         # ``EXPORT_SAFETY_W`` keeps a few-watt meter fluctuation from latching.
-        direct_grid_power = (
-            self._float(CONF_GRID_IMPORT_POWER)
-            if self.is_direct_local and self.config.get(CONF_GRID_IMPORT_POWER)
-            else None
-        )
-        export_w = (
-            self.power_flow.grid_export_w
-            if self.power_flow
-            else normalize_grid_flow(direct_grid_power)[1]
-            if direct_grid_power is not None
-            else None
-        )
+        meter_power = self._float(CONF_GRID_IMPORT_POWER)
+        grid_import_power, export_w = normalize_grid_flow(meter_power) if meter_power is not None else (None, None)
         export_detected = (
             export_w > FLOW_NOISE_FLOOR_W if export_w is not None else None
         )
@@ -1942,9 +1949,9 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if self.config.get(CONF_GRID_IMPORT_POWER):
                     latest_meter = self._float(CONF_GRID_IMPORT_POWER)
                     if latest_meter is not None:
-                        export_w = normalize_grid_flow(latest_meter)[1]
+                        meter_power = latest_meter
+                        grid_import_power, export_w = normalize_grid_flow(meter_power)
                         export_detected = export_w > FLOW_NOISE_FLOOR_W
-                        direct_grid_power = latest_meter if self.is_direct_local else None
                         if (
                             self.runtime.execution_enabled
                             and export_w > EXPORT_SAFETY_W
@@ -2318,7 +2325,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             if local_snapshot is not None
             else None
         )
-        load_power = flow.load_w if flow else self._load_power()
+        load_power = self._load_power()
         battery_charge_power = actual_charge_power
         battery_output_power = actual_discharge_power
         battery_power = (
@@ -2327,25 +2334,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             and actual_charge_power is not None
             else flow.battery_net_power_w
             if flow and self.config.get(CONF_DEVICE_TYPE) != DEVICE_ECOFLOW
-            else None
-        )
-        grid_power = (
-            flow.grid_power_w
-            if flow
-            else direct_grid_power
-        )
-        grid_import_power = (
-            flow.grid_import_w
-            if flow
-            else normalize_grid_flow(direct_grid_power)[0]
-            if direct_grid_power is not None
-            else None
-        )
-        grid_export_power = (
-            flow.grid_export_w
-            if flow
-            else normalize_grid_flow(direct_grid_power)[1]
-            if direct_grid_power is not None
             else None
         )
         data = {
@@ -2374,9 +2362,9 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 soc, load_power, runtime_settings
             ),
             "battery_runtime_reserve_soc": runtime_settings.reserve_soc,
-            "grid_flow_power_w": grid_power,
+            "grid_flow_power_w": meter_power,
             "grid_import_power_w": grid_import_power,
-            "grid_export_power_w": grid_export_power,
+            "grid_export_power_w": export_w,
             "battery_power_w": battery_power,
             "battery_charge_power_w": battery_charge_power,
             "battery_output_power_w": battery_output_power,
@@ -2589,7 +2577,8 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             ),
             "capacity_learning_ready": learned_capacity is not None,
             "efficiency_learning_supported": (
-                bool(self.config.get(CONF_EFFICIENCY_GRID_POWER)) or self._balanced_learning_supported
+                self._delivery_confirmation_configured if self.config.get(CONF_EFFICIENCY_GRID_POWER)
+                else self._balanced_learning_supported
             ),
             "efficiency_learning_samples": (
                 round_trip_summary.get("sample_count", 0) if self.config.get(CONF_EFFICIENCY_GRID_POWER)

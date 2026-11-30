@@ -270,3 +270,25 @@ def test_direct_learning_tracks_only_supported_measurements(meter, qualified, ex
         assert data["price_spread_dkk_per_kwh"] == 3
 
     asyncio.run(scenario())
+
+
+def test_direct_meter_without_delivery_corroboration_explains_the_missing_input():
+    from house_battery.sensor import FbpBatteryLearningSensor
+
+    async def scenario():
+        coord, _, _, _ = await coordinator()
+        coord.entry.options.update({
+            CONF_EFFICIENCY_GRID_POWER: "sensor.phase",
+            "grid_isolation_switch_entity": None,
+        })
+        coord.runtime.adaptive_enabled = True
+        status = await coord._async_update_data()
+        coord.async_set_updated_data(status)
+        assert FbpBatteryLearningSensor(coord).native_value == "not_configured"
+        summary = status["measured_round_trip_efficiency"]
+        assert summary["collection_phase"] == "awaiting_configuration"
+        assert status["planning_efficiency_source"] == "configured_fallback"
+        assert status["adaptation"]["recommendations"][0]["message"] == summary["reason"]
+        assert status["battery_sizing"]["reason"] == summary["reason"]
+
+    asyncio.run(scenario())

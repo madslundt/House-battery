@@ -268,6 +268,10 @@ def sizing_prerequisites(
     measured = _number(efficiency_summary.get("planning_efficiency_pct"))
     samples = efficiency_summary.get("sample_count")
     source = efficiency_summary.get("source")
+    if not source:
+        return "Bind an active-power efficiency meter to qualify battery sizing"
+    if efficiency_summary.get("status") == "not_configured" and efficiency_summary.get("reason"):
+        return efficiency_summary["reason"]
     if (not isinstance(source, str) or not source.strip()
             or efficiency_summary.get("method") != "matched_soc_grid_meter"
             or efficiency_summary.get("status") != "ready"

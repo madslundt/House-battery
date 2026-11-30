@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "custom_components"))
 from house_battery.actuator import LocalControlAdapter
 from house_battery.config_flow import _direct_schema, _schema
 from house_battery.const import (
+    CONF_ACCOUNTING_LOAD_POWER,
     CONF_BATTERY_CHARGE_POWER,
     CONF_BATTERY_DISCHARGE_POWER,
     CONF_CHARGE_POWER_CONTROL,
@@ -451,10 +452,29 @@ def test_ecoflow_measured_battery_flow_uses_device_input_and_output() -> None:
             CONF_BATTERY_DISCHARGE_POWER: "sensor.river_ac_output",
         }))
 
+        assert coordinator._power_flow() is None
+        assert not coordinator._balanced_learning_supported
+        assert coordinator._measured_battery_power(None) == pytest.approx((0, 103.6))
+        coordinator.entry.options[CONF_ACCOUNTING_LOAD_POWER] = "sensor.whole_house"
+        hass.states.async_set("sensor.whole_house", "607.6", {"unit_of_measurement": "W"})
         flow = coordinator._power_flow()
         assert flow is not None
-        assert flow.battery_charge_power_w == pytest.approx(405.3)
+        assert coordinator._balanced_learning_supported
+        assert flow.battery_output_power_w == pytest.approx(103.6)
+        assert coordinator._load_power() == 98.7
         assert coordinator._measured_battery_power(flow) == pytest.approx((0, 103.6))
+        from test_house_battery_cutoff_gate import Store
+        runtime = RuntimeState()
+        for _ in range(5):
+            runtime.battery_learner.add_capacity_sample(1800)
+        coordinator.store = Store(runtime)
+        await coordinator.async_initialize()
+        assert not coordinator.runtime.battery_learner.capacity_samples_wh
+        for _ in range(5):
+            runtime.battery_learner.add_capacity_sample(1600)
+        coordinator.store = Store(RuntimeState.from_dict(runtime.as_dict()))
+        await coordinator.async_initialize()
+        assert coordinator._learned_capacity_wh == 1600
 
     asyncio.run(scenario())
 

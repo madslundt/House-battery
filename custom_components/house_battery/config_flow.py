@@ -433,6 +433,8 @@ class Fbp1200OptionsFlow(config_entries.OptionsFlow):
                     CONF_CHARGE_POWER_CONTROL, CONF_DISCHARGE_POWER_CONTROL,
                 )
             )
+            if device_type == DEVICE_ECOFLOW:
+                optional_keys += (CONF_GRID_IMPORT_POWER, CONF_ACCOUNTING_LOAD_POWER)
             # Explicit cleared values override the original setup bindings
             # when the coordinator merges entry data with these options.
             data = {

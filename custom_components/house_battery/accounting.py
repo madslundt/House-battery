@@ -152,6 +152,8 @@ class LedgerInterval:
     charge_cost_dkk: float | None = None
     discharge_value_dkk: float | None = None
 
+    savings_degradation_dkk: float | None = None
+
 
 @dataclass(slots=True)
 class EnergyLedger:
@@ -222,8 +224,9 @@ class EnergyLedger:
         # avoided import (there is no export contract to settle against), so it
         # must not reduce the measured import cost.
         actual = accumulator.import_cost_dkk if quality == "good" else None
+        savings_wear = accumulator.flow_discharge_wh / 1000 * degradation_cost
         savings = (
-            baseline - actual - accumulator.flow_discharge_wh / 1000 * degradation_cost
+            baseline - actual - savings_wear
             if baseline is not None and actual is not None
             else None
         )
@@ -255,6 +258,7 @@ class EnergyLedger:
             actual_cost_dkk=actual,
             degradation_dkk=degradation,
             net_savings_dkk=savings,
+            savings_degradation_dkk=savings_wear if savings is not None else None,
             quality=quality,
             battery_quality=battery_quality,
             charge_cost_dkk=charge_cost,
@@ -384,6 +388,9 @@ class EnergyLedger:
                 "net_savings_dkk", "charge_cost_dkk", "discharge_value_dkk",
             ):
                 interval[key] = _finite_number(interval.get(key))
+            interval.setdefault("savings_degradation_dkk", (
+                interval.get("degradation_dkk") if interval["net_savings_dkk"] is not None else None
+            ))
             intervals.append(LedgerInterval(**interval))
         saved_savings = _finite_number(data.get("total_net_savings_dkk", 0))
         total_net_savings = (

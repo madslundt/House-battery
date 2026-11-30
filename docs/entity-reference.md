@@ -7,7 +7,7 @@ The default entity set covers live battery/load power, SOC, current and planned
 operation, consumption-learning coverage, today's energy and net return,
 lifetime energy and net return, battery sizing, and safety. Grid-meter readings
 and export safety are enabled by default only with a configured meter; household realized
-savings additionally need a whole-house load binding on direct-local entries.
+savings additionally need a whole-house load binding on direct-local and EcoFlow entries.
 The external-forecast switch defaults enabled only with a configured source.
 
 Everyday writable controls are Automatic control, Adaptive planning, Force safe mode, Allow
@@ -67,7 +67,7 @@ local TCP or command failures.
 | **Planned bill savings** | Optional estimate of electricity-bill savings over the current horizon before modeled wear and switching costs. Excludes terminal credit for energy left in the battery. |
 | **Planned wear cost** | Optional estimated battery-wear cost for the current plan, in DKK. Read alongside planned bill savings. |
 | **Planned switching cost** | Optional modeled cost of the current plan's action changes, in DKK. This is a planning allowance rather than a utility charge. |
-| **Estimated realized savings today/month/total** | Ledger estimate from sampled observed power and price. Direct-local FBP1200 entries need both a CT meter and whole-house load sensor for balanced grid/battery savings. Compare matching tariff periods, not one unusual day. |
+| **Estimated realized savings today/month/total** | Ledger estimate from sampled observed power and price. Direct-local and EcoFlow entries need independent grid and whole-house load readings for household savings. The connected-load sensor continues to describe the battery outlet. Compare matching tariff periods, not one unusual day. |
 | **Average charge price / discharge value** | Energy-weighted known tariff for charge/discharge energy estimated by integrating reported battery power. Corresponding DKK cost/value totals are available. These are battery-energy tariff estimates, not a complete household bill calculation. |
 | **Battery charge cost / discharge value** | Recorded charge energy × tariff paid and discharge energy × tariff avoided, summed for today, yesterday, this/last week, this/last month, and total. Works from battery telemetry and known prices without a CT meter or whole-house load sensor. |
 | **Battery net savings** | Discharge value minus charge cost in DKK for the same periods. This is the battery's recorded monetary return before wear and purchase cost; it is separate from the balanced household **Estimated realized savings** estimate. |
@@ -87,7 +87,12 @@ estimate instead of an infinite duration.
 Battery financial totals update after each completed 15-minute ledger interval
 with sufficient telemetry. Each reading supplies the power estimate until the next
 valid reading, up to two minutes later. Elapsed time is split at tariff and ledger
-boundaries. Household costs use the tariff for each measured portion of load and import. Only energy with known prices contributes to the
+boundaries. Household costs use the tariff for each measured portion of load and import.
+Ledger exports report battery wear for all measured discharge in `degradation_dkk`
+and the share used in household savings in `savings_degradation_dkk`.
+On EcoFlow entries, household savings recorded before 1.18.0 could include
+unrelated loads. The upgrade preserves historical financial totals and starts
+fresh capacity learning from the corrected pair of measurements. Only energy with known prices contributes to the
 cost/value totals; missing historic prices are not reconstructed. Negative
 prices and negative returns are preserved. A charge-only day can have negative
 net savings while the stored energy is used on a later day. Net savings excludes
@@ -118,7 +123,7 @@ known expensive window has enough forecast load to use the extra energy. With
 | **Planning round-trip efficiency** | The percentage the optimizer currently uses. Its source identifies the configured fallback, qualified matched-SOC measurement or legacy balanced-flow estimate. Enabled by default when an efficiency meter is bound. |
 | **Learned round-trip efficiency** | Qualified round-trip efficiency adopted by planning. With an efficiency grid meter bound, three consistent independent matched-SOC periods are required; otherwise the configured fallback applies. Legacy balanced-flow learning remains available without that binding. |
 | **Measured round-trip efficiency** | With a true active-power efficiency meter configured, estimates charging input after idle-baseline subtraction and connected load delivered across matching-SOC periods. A stable whole-home meter or correctly scoped phase meter can be used. Attributes show the current collection phase, cycle starting SOC, most recent window event, accepted periods and effective planning source. There is no hardcoded target efficiency; the configured fallback applies until evidence qualifies. Without the meter, the original seven-day battery-telemetry ratio remains diagnostic only. |
-| **Battery learning** | `learning` while a supported model gathers evidence, `ready` when all supported models qualify, or `not_configured` when neither model has the necessary inputs. A direct-local installation with an efficiency meter qualifies on efficiency alone. Attributes show support, sample counts and readiness for each model. |
+| **Battery learning** | `learning` while a supported model gathers evidence, `ready` when all supported models qualify, or `not_configured` when neither model has the necessary inputs. Direct-local capacity uses the configured rating. Efficiency learning needs a meter plus either an isolation switch or independent grid and whole-house load readings to confirm discharge. Attributes show support, sample counts and readiness for each model. |
 | **Load learning coverage** | Percentage of the 7-day, 15-minute demand profile with enough observations. Higher is better. |
 | **Load forecast mean absolute error** | MAE in W of saved advance predictions against substantially covered measured demand. Unavailable until issued predictions can be scored. Optimizer state attributes provide lead-band scores, coverage and bias; the old online smoothing error is separate. |
 | **External price forecast accuracy** | `unknown`, `excellent`, `good`, `fair`, or `poor` for the displayed primary source. The `price_forecast_sources` attribute provides independent MAE, bias, sample count, buffer coverage, update time, and validation status for every configured source. | A positive 0.18 DKK/kWh bias means that source is normally 0.18 too high; raise the uncertainty buffer or keep use disabled if that makes marginal cycles unsafe. |

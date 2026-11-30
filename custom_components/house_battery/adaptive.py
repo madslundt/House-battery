@@ -111,6 +111,8 @@ def _qualification(
         code, message = "meter_unbound", "An independent real-grid power sensor is required"
     elif evidence["method"] != _METHOD:
         code, message = "invalid_method", "Efficiency must come from matched-SOC real-grid measurements"
+    elif evidence["measurement_status"] == "not_configured":
+        code, message = "delivery_unconfirmed", evidence["measurement_reason"]
     elif evidence["measurement_status"] != "ready":
         code, message = "measurement_pending", "Awaiting fresh, stable matched-SOC efficiency evidence"
     elif samples < _REQUIRED_SAMPLES:
@@ -144,6 +146,9 @@ def build_recommendations(
         measurement_message = (
             "Bind an independent real-grid power sensor for matched-SOC efficiency learning"
         )
+    elif code == "delivery_unconfirmed":
+        measurement_status, severity = "manual_action", "warning"
+        measurement_message = qualification["message"]
     elif code == "qualified":
         measurement_status, severity = "satisfied", "info"
         measurement_message = "Qualified measured efficiency is applied to planning"

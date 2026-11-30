@@ -677,3 +677,16 @@ def test_household_savings_pair_each_load_and_import_reading_with_its_tariff():
     closed = EnergyLedger().close(accumulator, .35)
     assert closed.baseline_cost_dkk == pytest.approx((1.2 * 4 + .2 * 1) / 8)
     assert closed.net_savings_dkk == pytest.approx(closed.baseline_cost_dkk - .175 * .35)
+
+
+def test_closed_interval_exports_wear_used_by_household_savings():
+    accumulator = IntervalAccumulator(datetime(2026, 11, 30, 12, tzinfo=UTC))
+    for minute in range(15):
+        accumulator.add(seconds=60, load_w=1000, grid_power_w=0, charge_w=0,
+                        discharge_w=1000, price=3, soc=50, action=Action.BATTERY,
+                        flow_available=minute < 12)
+    closed = EnergyLedger().close(accumulator, .4)
+    assert closed.degradation_dkk == pytest.approx(.25 * .4)
+    assert closed.savings_degradation_dkk == pytest.approx(.2 * .4)
+    assert closed.net_savings_dkk == pytest.approx(
+        closed.baseline_cost_dkk - closed.actual_cost_dkk - closed.savings_degradation_dkk)
