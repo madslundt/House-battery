@@ -297,6 +297,7 @@ def test_direct_meter_without_delivery_corroboration_explains_the_missing_input(
 
 def test_real_coordinator_distinguishes_dropouts_spikes_and_safety_faults():
     from dataclasses import replace
+
     from house_battery.local_tcp import LocalProtocolError
 
     async def scenario():

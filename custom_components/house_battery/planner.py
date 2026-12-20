@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from math import ceil, floor, isfinite, sqrt
 from typing import NamedTuple
@@ -139,7 +139,9 @@ class _SlotLimits:
             discharge_w = capabilities.discharge_setpoint_w(settings.discharge_power_w, load_w)
         return cls(
             sqrt(settings.round_trip_efficiency),
-            max(0.0, settings.charge_power_w - load_w) * hours,
+            capabilities.charge_available_wh(settings.charge_power_w, hours, slot.expected_load_wh)
+            if capabilities.ac_input_limit_w is not None or capabilities.charge_power_semantics == "charge_only"
+            else max(0.0, settings.charge_power_w - load_w) * hours,
             discharge_w * hours,
             isolated,
         )
@@ -217,9 +219,14 @@ def _slot_transition(
 
     if action is Action.CHARGE:
         headroom_wh = max(0.0, maximum_step * settings.energy_step_wh - energy_wh)
-        charge_budget_wh = limits.charge_input_wh * charge_efficiency
+        available = limits.charge_input_wh
+        if settings.control_capabilities.charge_curve:
+            available = settings.control_capabilities.tapered_input_wh(
+                available, energy_wh, settings.capacity_wh, charge_efficiency,
+            )
+        charge_budget_wh = available * charge_efficiency
         input_wh = min(
-            limits.charge_input_wh,
+            available,
             headroom_wh / charge_efficiency,
         )
         can_move = input_wh > 0
@@ -491,7 +498,18 @@ def _partial_charge_candidates(
         # Full-budget endpoints are already emitted by the ordinary CHARGE
         # transition. Retain only early ceiling hits here, so every queued
         # predecessor has the same extra physical stop cost and end mode.
-        while window and window[0][1].energy_step <= endpoint - budget_steps:
+        while window:
+            first = window[0][1].energy_step
+            reachable = budget_steps
+            if settings.control_capabilities.charge_curve:
+                # The integrated endpoint is monotone in starting energy,
+                # even across a rate change, so the same queue remains valid.
+                available = settings.control_capabilities.tapered_input_wh(
+                    limits.charge_input_wh, first * step_wh, settings.capacity_wh, efficiency,
+                )
+                reachable = floor(available * efficiency / step_wh + 1e-9)
+            if first + reachable > endpoint:
+                break
             window.popleft()
         if not window:
             continue
@@ -559,6 +577,24 @@ def optimize(
         committed_slot = None
     if not 0 <= soc <= 100:
         return Plan(now, (), 0, 0, 0, 0, 0, "Battery SOC is invalid")
+
+    # Archive and replay the unadjusted inputs plus the selected policy, so
+    # a confirmed adjustment is never compounded across replans or trials.
+    adjustment = settings.policy_adjustment
+    adjusted_floor = terminal_price_floor_dkk_per_kwh
+    if adjustment in ("profit_minus_0.05", "profit_plus_0.05"):
+        delta = .05 if adjustment == "profit_plus_0.05" else -.05
+        settings = replace(settings, minimum_profit_dkk_per_kwh=max(
+            0, min(10, settings.minimum_profit_dkk_per_kwh + delta)
+        ))
+    elif adjustment == "peak_load_plus_50w":
+        peak = sorted(s.price for s in valid)[len(valid) * 3 // 4]
+        valid = [replace(s, expected_load_wh=s.expected_load_wh + 50 * s.hours)
+                 if s.price >= peak else s for s in valid]
+    elif adjustment == "terminal_floor_plus_5pct":
+        adjusted_floor *= 1.05
+    elif adjustment == "terminal_floor_minus_5pct":
+        adjusted_floor *= .95
 
     step_wh = settings.energy_step_wh
     minimum_step = ceil(settings.capacity_wh * settings.reserve_soc / 100 / step_wh)
@@ -716,10 +752,10 @@ def optimize(
     # it a carryover credit would buy power for an unexecutable arbitrage cycle.
     acquisition_price, inventory_price = _terminal_prices(valid)
     terminal_price = max(
-        acquisition_price, terminal_price_floor_dkk_per_kwh,
+        acquisition_price, adjusted_floor,
     ) if settings.discharge_enabled else 0.0
     terminal_inventory_price = max(
-        inventory_price, terminal_price_floor_dkk_per_kwh,
+        inventory_price, adjusted_floor,
     ) if settings.discharge_enabled else 0.0
     discharge_efficiency = sqrt(settings.round_trip_efficiency)
     # Value leftover energy at its best future discharge opportunity: the

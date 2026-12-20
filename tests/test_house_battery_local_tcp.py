@@ -738,3 +738,23 @@ def test_telemetry_validator_rejects_transiently_missing_stack_units(soc: int) -
     )
     assert missing_unit is not None and not missing_unit.retryable
     assert "lost" in missing_unit.reason
+
+
+def test_external_change_watch_requires_repeated_verified_conflicts():
+    from datetime import UTC, datetime, timedelta
+
+    from house_battery.local_tcp import ControlWatch
+
+    now = datetime.now(UTC)
+    verified = {"3023": "10", "3024": "90", "3003": "1,00:00,23:59,-800,0,6,5,0,0,90,10"}
+    watch = ControlWatch()
+    watch.observe(now, {}, verified)
+    equivalent = dict(verified, **{"3003": "1,00:00,23:59,-800,0,6,0,0,0,90,10"})
+    assert watch.observe(now, equivalent, verified)["changes_24h"] == 0
+    for i in range(1, 4):
+        result = watch.observe(now + timedelta(minutes=i), {**verified, "3024": "100"}, verified)
+        assert result["suspected"] is (i == 3)
+    assert result["registers"] == ["3024"]
+    watch.observe(now + timedelta(minutes=4), {}, None)
+    assert watch.observe(now + timedelta(minutes=5), equivalent, verified)["changes_24h"] == 3
+    assert not watch.observe(now + timedelta(days=2), equivalent, verified)["suspected"]

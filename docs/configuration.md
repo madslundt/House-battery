@@ -56,6 +56,18 @@ EcoFlow measures battery transfer from its AC input and output. On both direct-l
 and EcoFlow entries, household savings require a whole-house grid meter and load
 sensor. Battery runtime uses the connected load.
 
+## Direct-local learning options
+
+Under **Configure**, the following settings are optional. Both planning
+changes default to off.
+
+| Field | Use |
+| --- | --- |
+| Dedicated battery AC input meter | Active power in W for the entire battery input including pass-through load. Use a meter dedicated to this battery, separate from the household meter. |
+| Battery temperature | A pack or cell temperature sensor in °C. Leave blank when only ambient or inverter temperature is available. |
+| Use independently measured charge rates in planning | Allow [qualified charge calibration](optimization.md#charge-calibration) to change modeled charging rates. |
+| Apply validated policy tuning | Allow [one tested economic adjustment](optimization.md#policy-tuning) while Adaptive planning is active and qualified. |
+
 ## Measured efficiency for planning
 
 In the integration's **Configure** flow, select **Efficiency measurement grid

@@ -51,7 +51,7 @@ local TCP or command failures.
 | Entity | Plain-language description |
 | --- | --- |
 | **Battery state of charge** | Current usable battery percentage reported directly by the battery. |
-| **Battery runtime** | Estimated time to the configured reserve SOC at the current connected load, displayed as `4 h 20 min` or `1 d 3 h 30 min`. Enabled by default. Uses learned capacity and efficiency when ready, otherwise configured values, and the planner's discharge-loss model. Its `hours`, `soc`, `load_power_w`, and `reserve_soc` attributes expose the inputs and numeric duration. |
+| **Battery runtime** | Estimated time to the configured reserve SOC at the current connected load, displayed as `4 h 20 min` or `1 d 3 h 30 min`. Enabled by default. Uses learned capacity and efficiency when ready, otherwise configured values, and the planner's discharge-loss model. Its `hours`, `soc`, `load_power_w`, and `reserve_soc` attributes expose the inputs and numeric duration. The separate `forecast` attribute integrates the learned profile and scheduled loads for up to 72 hours without recharging. It gives `hours` and a UTC `until` for `reserve` or `power_limit`, or reports `missing_load`, `unavailable` or `beyond_forecast`. |
 | **Battery runtime hours** | Optional numeric version of **Battery runtime**, in hours, for charts and automations. |
 | **Battery sizing** | Enabled-by-default read-only assessment: `learning`, `bigger_battery_better`, `size_is_fine`, or `battery_too_big`. Attributes include the reason, evidence, capacity comparisons, marginal annual savings and payback. Updates daily independently of adaptive planning. It annualizes qualified recent measured-load/known-price hindsight with measured efficiency, losses, wear and switching costs; it does not forecast annual returns or value backup runtime. See [qualification and recommendation rules](optimization.md#battery-sizing). |
 | **Connected load power** | Power currently demanded by the load the battery can actually serve. It trains the forecast. |
@@ -198,3 +198,16 @@ plan/decision history before keeping or reverting it.
 
 With multiple House Battery entries, provide `config_entry_id` to every
 service. See [examples](examples.md) for exact service YAML.
+
+## Optimizer state diagnostics
+
+- `charge_calibration` shows SOC gain, evidence counts, the inferred input
+  budget, temperature band, charge fractions and whether the model is active.
+- `policy_tuning` reports the latest [policy trial](optimization.md#policy-tuning),
+  its selected candidate when validated, and any applied adjustment.
+- `competing_control` reports changes to direct-local registers after verified
+  automatic commands. Three mismatches within 24 hours set `suspected`. The
+  last changed register IDs and timestamp can help locate a device schedule
+  or external automation. Only consecutive healthy automatic polls within
+  three minutes are compared. The history resets on restart. The diagnostic
+  never issues a command or disables control.

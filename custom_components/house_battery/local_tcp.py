@@ -11,7 +11,7 @@ import json
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 DEFAULT_PORT = 8080
@@ -243,6 +243,7 @@ class FbpLocalTcpClient:
         self.timeout = timeout
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self.verified_controls: dict[str, str] = {}
         self._serial = 0
         self._lock = asyncio.Lock()
 
@@ -415,6 +416,7 @@ class FbpLocalTcpClient:
                 **{key: SLOT_DISABLED for key in REG_CONTROL_TIME_SLOTS[1:]},
             }
             if _controls_match(expected, controls):
+                self.verified_controls = dict(expected)
                 return
             await self.async_set_limits(minimum_soc, maximum_soc)
             await self.async_set_mode(
@@ -525,6 +527,7 @@ class FbpLocalTcpClient:
                 if not values.keys() <= observed.keys():
                     raise
                 if _controls_match(values, observed):
+                    self.verified_controls = dict(observed)
                     return
                 if attempt + 1 == _MAX_CONFIRMED_WRITE_ATTEMPTS:
                     raise
@@ -536,6 +539,7 @@ class FbpLocalTcpClient:
             if not values.keys() <= observed.keys():
                 raise LocalProtocolError(f"native {label} control read-back incomplete")
             if _controls_match(values, observed):
+                self.verified_controls = dict(observed)
                 return
             last_mismatch = True
             if attempt + 1 < _MAX_CONFIRMED_WRITE_ATTEMPTS:
@@ -785,3 +789,31 @@ def _number(source: dict[str, Any], key: str) -> float | None:
 def _scaled(source: dict[str, Any], key: str, scale: float) -> float | None:
     value = _number(source, key)
     return value * scale if value is not None else None
+
+
+class ControlWatch:
+    """Compare the pre-command read with the last successful automatic write."""
+
+    def __init__(self) -> None:
+        self.expected: dict[str, str] = {}
+        self.changes: list[tuple[datetime, list[str]]] = []
+        self.last: datetime | None = None
+
+    def matches(self, observed: dict[str, str]) -> bool:
+        return bool(self.expected) and _controls_match(self.expected, observed)
+
+    def observe(
+        self, now: datetime, observed: dict[str, str], verified: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        self.changes = [(t, keys) for t, keys in self.changes if now - timedelta(days=1) < t <= now]
+        if (verified and self.expected and self.expected.keys() <= observed.keys()
+                and self.last and timedelta(0) <= now - self.last <= timedelta(minutes=3)):
+            changed = sorted(key for key, value in self.expected.items()
+                             if not _control_value_matches(key, value, observed[key]))
+            if changed:
+                self.changes.append((now, changed))
+        self.expected = dict(verified or {})
+        self.last = now
+        return {"suspected": len(self.changes) >= 3, "changes_24h": len(self.changes),
+                "registers": self.changes[-1][1] if self.changes else [],
+                "last_change": self.changes[-1][0].isoformat() if self.changes else None}

@@ -10,6 +10,11 @@ from typing import Any
 
 from .capabilities import ControlCapabilities
 
+POLICY_ADJUSTMENTS = (
+    "profit_minus_0.05", "profit_plus_0.05", "terminal_floor_minus_5pct",
+    "terminal_floor_plus_5pct", "peak_load_plus_50w",
+)
+
 
 class Action(StrEnum):
     """Mutually exclusive operating decisions."""
@@ -75,8 +80,12 @@ class PlannerSettings:
     partial_charge_targets: tuple[int, ...] | None = None
     control_capabilities: ControlCapabilities = field(default_factory=ControlCapabilities)
 
+    policy_adjustment: str | None = None
+
     def validate(self) -> None:
         self.control_capabilities.validate()
+        if self.policy_adjustment is not None and self.policy_adjustment not in POLICY_ADJUSTMENTS:
+            raise ValueError("Invalid policy adjustment")
         if self.capacity_wh <= 0 or self.energy_step_wh <= 0:
             raise ValueError("Capacity and energy step must be positive")
         if not 0 <= self.reserve_soc < self.target_soc <= 100:

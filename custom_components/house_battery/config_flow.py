@@ -12,8 +12,11 @@ from homeassistant.helpers import selector
 
 from .const import (
     CONF_ACCOUNTING_LOAD_POWER,
+    CONF_APPLY_VALIDATED_TUNING,
     CONF_BATTERY_CHARGE_POWER,
     CONF_BATTERY_DISCHARGE_POWER,
+    CONF_BATTERY_INPUT_METER,
+    CONF_BATTERY_TEMPERATURE,
     CONF_CHARGE_POWER_CONTROL,
     CONF_COMMISSIONED,
     CONF_DEVICE_TYPE,
@@ -35,6 +38,7 @@ from .const import (
     CONF_PRICE_FORECAST_ENTITIES,
     CONF_PRICE_FORECAST_ENTITY,
     CONF_SOC,
+    CONF_USE_CHARGE_CALIBRATION,
     DEFAULT_PORT,
     DEVICE_ECOFLOW,
     DEVICE_ENTITY_CONTROLS,
@@ -170,6 +174,12 @@ def _direct_schema(defaults: dict[str, Any], *, options: bool = False) -> vol.Sc
         _optional(CONF_GRID_ISOLATION_SWITCH, defaults): _entity("switch"),
     }
     if options:
+        fields[_optional(CONF_BATTERY_INPUT_METER, defaults)] = _efficiency_meter()
+        fields[_optional(CONF_BATTERY_TEMPERATURE, defaults)] = _unit_entity("sensor", "°C")
+        fields[vol.Required(CONF_APPLY_VALIDATED_TUNING,
+                            default=defaults.get(CONF_APPLY_VALIDATED_TUNING, False))] = bool
+        fields[vol.Required(CONF_USE_CHARGE_CALIBRATION,
+                            default=defaults.get(CONF_USE_CHARGE_CALIBRATION, False))] = bool
         fields[
             vol.Required(
                 CONF_COMMISSIONED, default=defaults.get(CONF_COMMISSIONED, False)
@@ -426,7 +436,8 @@ class Fbp1200OptionsFlow(config_entries.OptionsFlow):
                         errors={"base": "invalid_device_control"},
                     )
             optional_keys = (
-                (CONF_GRID_IMPORT_POWER, CONF_ACCOUNTING_LOAD_POWER)
+                (CONF_GRID_IMPORT_POWER, CONF_ACCOUNTING_LOAD_POWER,
+                 CONF_BATTERY_INPUT_METER, CONF_BATTERY_TEMPERATURE)
                 if self._entry.data.get(CONF_HOST)
                 else (
                     CONF_FAULT, CONF_ONLINE,

@@ -200,6 +200,8 @@ def test_options_can_remove_optional_bindings_selected_during_setup(direct_local
         }
         if direct_local:
             optional.update({
+                "battery_input_meter_entity": "sensor.old_input",
+                "battery_temperature_entity": "sensor.old_temp",
                 CONF_GRID_IMPORT_POWER: "sensor.old_grid",
                 CONF_ACCOUNTING_LOAD_POWER: "sensor.old_house_load",
             })
@@ -229,6 +231,9 @@ def test_options_can_remove_optional_bindings_selected_during_setup(direct_local
         merged = {**original, **result["data"]}
 
         assert all(not merged.get(key) for key in optional)
+        if direct_local:
+            assert merged["use_charge_calibration"] is False
+            assert merged["apply_validated_tuning"] is False
         assert not merged.get(CONF_PRICE_FORECAST_ENTITY)
         assert merged[CONF_PRICE_ENTITIES] == ["sensor.price", "binary_sensor.tomorrow"]
         assert merged[CONF_COMMISSIONED]

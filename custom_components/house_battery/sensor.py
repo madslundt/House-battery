@@ -503,6 +503,9 @@ class FbpSystemStateSensor(Fbp1200Entity, SensorEntity):
             "load_forecast_status",
             "issued_load_forecast_accuracy",
             "policy_replay_evidence",
+            "policy_tuning",
+            "competing_control",
+            "charge_calibration",
             "planning_evidence_error",
             "price_input_diagnostics",
             "price_patterns",
@@ -551,6 +554,7 @@ class FbpBatteryRuntimeSensor(Fbp1200Entity, SensorEntity):
             "soc": data.get("soc"),
             "load_power_w": data.get("load_power_w"),
             "reserve_soc": data.get("battery_runtime_reserve_soc"),
+            **({"forecast": data["forecast_runtime"]} if "forecast_runtime" in data else {}),
         }
 
 

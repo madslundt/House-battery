@@ -40,7 +40,7 @@ class _Case:
     initial_wh: float
     settings: PlannerSettings
     action: Action = Action.GRID
-    held: PlannedSlot | None = None
+    published: tuple[PlannedSlot, ...] = ()
     metrics: dict[str, float] = field(default_factory=_empty_metrics)
 
 
@@ -61,7 +61,11 @@ def _execute(
     upper = plant.capacity_wh * target_soc / 100
     charge = discharge = 0.0
     if action is Action.CHARGE:
-        requested = max(0, plant.charge_power_w * hours - load_wh)
+        caps = plant.control_capabilities
+        requested = caps.tapered_input_wh(
+            caps.charge_available_wh(plant.charge_power_w, hours, load_wh),
+            start, plant.capacity_wh, efficiency,
+        )
         charge = min(requested, max(0, upper - start) / efficiency)
     elif action is Action.BATTERY:
         requested = plant.control_capabilities.discharge_setpoint_w(
@@ -236,20 +240,29 @@ def evaluate_policies(
                 close()
                 segments += 1
                 energy = settings.capacity_wh * record["soc"] / 100
-                cases = {name: _Case(energy, energy, settings, action, commitment)
+                cases = {name: _Case(energy, energy, settings, action, (commitment,) if commitment else ())
                          for name in ("current", "zero_profit")}
             load = row["load_wh"] * (right - left) / (end - start)
             discharge_enabled = record.get("current_discharge_enabled", True) if current.start <= issued < current.end else True
             for name, case in cases.items():
-                candidate = settings if name == "current" else replace(settings, minimum_profit_dkk_per_kwh=0)
+                candidate = settings if name == "current" else replace(
+                    settings, minimum_profit_dkk_per_kwh=0,
+                    policy_adjustment=None if (settings.policy_adjustment or "").startswith("profit_")
+                    else settings.policy_adjustment,
+                )
+                # The prior plan may already have published a different action
+                # for this tariff. A delayed poll must not extend the last
+                # tariff's command or import the other policy's commitment.
+                held = next((slot for slot in case.published
+                             if slot.end == current.end and slot.start < left < slot.end), None)
                 plan = optimize(slots, now=left, soc=case.stored_wh / settings.capacity_wh * 100,
                                 settings=candidate, current_action=case.action,
-                                committed_slot=case.held if case.held and case.held.end > left else None,
+                                committed_slot=held,
                                 terminal_price_floor_dkk_per_kwh=record.get("terminal_price_floor_dkk_per_kwh", 0.0),
                                 current_discharge_enabled=discharge_enabled)
                 decision = plan.slots[0] if plan.slots else None
                 action = decision.action if decision else Action.GRID
-                case.held = decision
+                case.published = tuple(plan.slots)
                 _execute(case, action, load_wh=load, hours=hours, price=row["price"],
                          target_soc=(decision.charge_target_soc or settings.target_soc)
                          if decision else settings.target_soc, plant=settings)

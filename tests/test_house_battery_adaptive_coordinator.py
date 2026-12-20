@@ -207,3 +207,29 @@ def test_forecast_tuning_reaches_real_planner_slots_without_replacing_known_pric
             assert all(datetime.fromisoformat(v["start"]) >= known_end for v in accuracy.outstanding.values())
 
     asyncio.run(scenario())
+
+
+def test_tuning_requires_separate_permission_and_qualified_efficiency(monkeypatch):
+    from house_battery.planning_evidence import evidence_scope
+    from house_battery.tuning import tuning_scope
+
+    async def scenario():
+        coord, _, _, _ = await coordinator()
+        coord.entry.options[CONF_EFFICIENCY_GRID_POWER] = "sensor.phase"
+        coord.runtime.adaptive_enabled = True
+        measurement = QualifiedMeasurement()
+        coord.runtime.measured_efficiency = measurement
+        before = coord._settings()
+        source = evidence_scope(coord.config, direct=True, time_zone="UTC")
+        report = {"status": "validated", "scope": tuning_scope(source, before),
+                  "last_day": datetime.now(UTC).date().isoformat(),
+                  "candidate": "terminal_floor_minus_5pct"}
+        monkeypatch.setattr(coord, "_tuning_report", report)
+        assert coord._settings().policy_adjustment is None
+        coord.entry.options["apply_validated_tuning"] = True
+        assert coord._settings().policy_adjustment == "terminal_floor_minus_5pct"
+        assert coord._settings().reserve_soc == before.reserve_soc
+        measurement.qualified = False
+        assert coord._settings().policy_adjustment is None
+
+    asyncio.run(scenario())

@@ -415,3 +415,27 @@ def test_period_money_has_no_reset_without_an_accounting_boundary() -> None:
 # The two daily-plan tests above are the functional coverage for the plan
 # sensor; keep the public catalogue import exercised in the same module.
 _ = SENSORS
+
+
+def test_forecast_runtime_follows_declared_load_and_stops_at_power_limit():
+    from test_house_battery_cutoff_gate import coordinator
+
+    async def scenario():
+        coord, client, _, _ = await coordinator()
+        client.soc = 70
+        coord.runtime.settings.update(capacity_kwh=1, reserve_soc=20, round_trip_efficiency=81,
+                                      discharge_power_w=800)
+        now = datetime.now(UTC)
+        coord.runtime.scheduled_loads = [{
+            "start": (now + timedelta(minutes=30)).isoformat(),
+            "end": (now + timedelta(hours=4)).isoformat(), "additional_w": 250,
+        }]
+        data = await coord._async_update_data()
+        assert data["battery_runtime_hours"] == pytest.approx(1.8)
+        assert data["forecast_runtime"]["hours"] == pytest.approx(1.15, abs=.005)
+        coord.runtime.scheduled_loads[0]["additional_w"] = 900
+        data = await coord._async_update_data()
+        assert data["forecast_runtime"]["status"] == "power_limit"
+        assert data["forecast_runtime"]["hours"] == pytest.approx(.5, abs=.005)
+
+    asyncio.run(scenario())
