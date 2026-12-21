@@ -1922,7 +1922,8 @@ def test_direct_load_history_is_reset_when_migrating_legacy_source() -> None:
 
 @pytest.mark.parametrize(
     "soc,load_w,can_discharge",
-    [(0, 0, False), (10, 250, False), (20, 250, False), (50, 0, False), (21, 250, True)],
+    [(0, 0, False), (10, 250, False), (20, 250, False), (50, 0, False),
+     (21, 250, False), (23, 250, False), (30, 250, True)],
 )
 @pytest.mark.parametrize("override", ["auto", "battery"])
 @pytest.mark.parametrize("reserve_soc,emergency_soc", [(10, 5), (20, 10), (60, 40)])

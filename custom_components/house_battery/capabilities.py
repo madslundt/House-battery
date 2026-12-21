@@ -9,6 +9,12 @@ from typing import Any
 
 DISCHARGE_EXPORT_SAFETY_MARGIN_W = 50.0
 DIRECT_SETPOINT_CEILING_W = 1200.0
+ISOLATED_HANDOVER_MARGIN_PCT = 3
+
+
+def isolated_discharge_floor(reserve: float, target: float) -> float:
+    """Allow for SOC rounding and the time needed to return to mains."""
+    return min(target, reserve + ISOLATED_HANDOVER_MARGIN_PCT)
 
 
 class DeliveryTopology(StrEnum):

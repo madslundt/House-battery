@@ -598,6 +598,7 @@ def optimize(
 
     step_wh = settings.energy_step_wh
     minimum_step = ceil(settings.capacity_wh * settings.reserve_soc / 100 / step_wh)
+    discharge_step = ceil(settings.capacity_wh * settings.discharge_floor_soc / 100 / step_wh)
     # The observed SOC is the source of truth for the starting energy.  Take it
     # directly from telemetry and never clamp it down to the charge *target*
     # ceiling.  A battery physically above target (e.g. 100% with target 90%)
@@ -631,6 +632,15 @@ def optimize(
             if slot.source != "known":
                 break
             recovery_deadline = index
+    # An isolated inverter supplies the entire backup load. Once back on
+    # mains, rebuild its reserve at the first physically feasible opportunity.
+    urgent_recovery = (
+        recovery_deadline is not None
+        and settings.control_capabilities.topology is DeliveryTopology.MAINS_ISOLATED
+    )
+    # Give a discharging inverter one grid/idle handover first. The next
+    # fresh idle reading invalidates the plan even inside the same tariff.
+    handover = urgent_recovery and current_action is Action.BATTERY
     initial = _State(initial_step, current_action)
     layers: list[dict[_State, _Node]] = [{initial: _Node(0.0, 0.0, None, None)}]
     for slot_index, slot in enumerate(valid):
@@ -653,6 +663,7 @@ def optimize(
         slot_actions = tuple(
             action for action in (Action.GRID, Action.BATTERY, Action.CHARGE)
             if (settings.charge_enabled or action is not Action.CHARGE)
+            and not (handover and slot_index == 0 and action is Action.CHARGE)
             and (current_discharge_enabled or slot_index != 0 or action is not Action.BATTERY)
         )
         for state in sorted(
@@ -668,7 +679,8 @@ def optimize(
             if slot_index == 0 and committed_slot is not None:
                 continuing_action = committed_slot.action
             locked_continuation = False
-            if holding_interval and continuing_action in actions:
+            if (holding_interval and continuing_action in actions
+                    and not (urgent_recovery and continuing_action is Action.GRID)):
                 # The electricity price is constant for the whole source slot.
                 # Keep the committed (or observed) action until that tariff
                 # boundary instead of allowing every minute-level refresh to
@@ -681,7 +693,7 @@ def optimize(
                     slot,
                     settings,
                     limits,
-                    minimum_step,
+                    discharge_step,
                     interval_maximum_step,
                     allow_substep_continuation=True,
                 )
@@ -697,7 +709,7 @@ def optimize(
                     slot,
                     settings,
                     limits,
-                    minimum_step,
+                    discharge_step,
                     interval_maximum_step,
                     allow_substep_continuation=(
                         holding_interval
@@ -737,7 +749,7 @@ def optimize(
                 layer[next_state] = candidate
         if not layer:
             return Plan(now, (), 0, 0, 0, 0, 0, "No plan satisfies battery constraints")
-        if slot_index == recovery_deadline:
+        if slot_index == recovery_deadline or (urgent_recovery and slot.source == "known"):
             # Recover fully when possible; a short horizon or insufficient
             # power may only permit partial recovery. Retain its best physical
             # reserve coverage without inventing energy or relaxing limits.
@@ -775,10 +787,10 @@ def optimize(
     inventory_net_price = max(
         0.0, terminal_inventory_price - settings.degradation_cost_dkk_per_kwh,
     )
-    initial_inventory_wh = max(0, initial.energy_step - minimum_step) * step_wh
+    initial_inventory_wh = max(0, initial.energy_step - discharge_step) * step_wh
 
     def terminal_credit(state: _State) -> float:
-        remaining_wh = max(0, state.energy_step - minimum_step) * step_wh
+        remaining_wh = max(0, state.energy_step - discharge_step) * step_wh
         retained_wh = min(initial_inventory_wh, remaining_wh)
         acquired_wh = max(0.0, remaining_wh - retained_wh)
         return discharge_efficiency / 1000 * (
@@ -828,7 +840,21 @@ def optimize(
             recovery_deadline is not None and slot.source == "known"
             and charged_wh > 0 and previous_energy < minimum_step * step_wh
         ):
-            reason = "Restore reserve at the cheapest feasible known prices; " + reason
+            if urgent_recovery:
+                reason = "Restore reserve immediately on mains power"
+                # A short recovery slot often uses the entire input budget.
+                # Bound its native ceiling even if the next refresh is lost.
+                # Keep an existing charge commitment and any independently
+                # planned energy above reserve.
+                if (charge_target is not None and settings.partial_charge_targets is None
+                        and not (slot is valid[0] and committed_slot is not None
+                                 and committed_slot.action is Action.CHARGE)):
+                    charge_target = min(charge_target, max(
+                        floor(settings.reserve_soc) + 1,
+                        ceil(100 * next_energy / settings.capacity_wh),
+                    ))
+            else:
+                reason = "Restore reserve at the cheapest feasible known prices; " + reason
         planned.append(
             PlannedSlot(
                 start=slot.start,

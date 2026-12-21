@@ -26,7 +26,7 @@ when a dashboard or automation needs it. Subsequent reloads keep that choice.
 
 | Entity | What it means | How to use it |
 | --- | --- | --- |
-| **Optimizer state** | `BOOTSTRAP`, `SHADOW`, `ACTIVE`, `RECOVERING`, `DEGRADED`, or `OUTAGE`. | Only `ACTIVE` permits automatic writes. `RECOVERING` is a two-minute, write-paused grace period for a lost direct local TCP connection; read its `reason` attribute when it is not active. Errors pause writes without turning off the automatic-control switch; valid inputs resume operation automatically. |
+| **Optimizer state** | `BOOTSTRAP`, `SHADOW`, `ACTIVE`, `RECOVERING`, `DEGRADED`, or `OUTAGE`. | Only `ACTIVE` permits automatic writes. `RECOVERING` is a two-minute pause in inverter writes for a lost direct local TCP connection; the grid input can still be restored near the discharge floor. See `reason` and `discharge_floor_soc`. Errors pause writes without turning off the automatic-control switch; valid inputs resume operation automatically. |
 | **Current plan slot** | The current planner action: `charge`, `grid`, `battery`, or `safe`. The slot start/end, reason, and expected battery movement are attributes. | This is the single source for the current planned action. Compare its state with **Battery activity**, which is measured independently. |
 | **Battery activity** | `charging`, `discharging`, or `idle` based on physical power telemetry. Direct-local FBP1200 entries use reported battery charge/output power because they lack a CT meter; legacy entries use the measured load/grid balance. | Compare with **Current plan slot** to see whether measured battery movement matches the plan. |
 | **Operation mode** | House Battery override selector: `auto`, `charge`, `battery`, or `grid`. | `auto` follows the optimizer. Forced actions are available only while automatic control is on; disabling control or pressing Force safe returns this selector to `auto`. |
@@ -51,7 +51,7 @@ local TCP or command failures.
 | Entity | Plain-language description |
 | --- | --- |
 | **Battery state of charge** | Current usable battery percentage reported directly by the battery. |
-| **Battery runtime** | Estimated time to the configured reserve SOC at the current connected load, displayed as `4 h 20 min` or `1 d 3 h 30 min`. Enabled by default. Uses learned capacity and efficiency when ready, otherwise configured values, and the planner's discharge-loss model. Its `hours`, `soc`, `load_power_w`, and `reserve_soc` attributes expose the inputs and numeric duration. The separate `forecast` attribute integrates the learned profile and scheduled loads for up to 72 hours without recharging. It gives `hours` and a UTC `until` for `reserve` or `power_limit`, or reports `missing_load`, `unavailable` or `beyond_forecast`. |
+| **Battery runtime** | Estimated time to the effective discharge floor at the current connected load, displayed as `4 h 20 min` or `1 d 3 h 30 min`. Enabled by default. Uses learned capacity and efficiency when ready, otherwise configured values, and the planner's discharge-loss model. Its `hours`, `soc`, `load_power_w`, `reserve_soc`, and `discharge_floor_soc` attributes expose the inputs and numeric duration. The separate `forecast` attribute integrates the learned profile and scheduled loads for up to 72 hours without recharging. It gives `hours` and a UTC `until` for `reserve` or `power_limit`, or reports `missing_load`, `unavailable` or `beyond_forecast`. |
 | **Battery runtime hours** | Optional numeric version of **Battery runtime**, in hours, for charts and automations. |
 | **Battery sizing** | Enabled-by-default read-only assessment: `learning`, `bigger_battery_better`, `size_is_fine`, or `battery_too_big`. Attributes include the reason, evidence, capacity comparisons, marginal annual savings and payback. Updates daily independently of adaptive planning. It annualizes qualified recent measured-load/known-price hindsight with measured efficiency, losses, wear and switching costs; it does not forecast annual returns or value backup runtime. See [qualification and recommendation rules](optimization.md#battery-sizing). |
 | **Connected load power** | Power currently demanded by the load the battery can actually serve. It trains the forecast. |
@@ -79,8 +79,8 @@ local TCP or command failures.
 Runtime assumes the current load remains constant, without future charging.
 It remains available while charging or using the grid and does not predict when
 the price plan will next discharge. The calculation is
-`capacity Wh × max(SOC − reserve SOC, 0) / 100 × sqrt(round-trip efficiency) / load W`.
-It reports `0 min` at or below reserve and `<1 min` for a positive duration under
+`capacity Wh × max(SOC − discharge floor SOC, 0) / 100 × sqrt(round-trip efficiency) / load W`.
+It reports `0 min` at or below the discharge floor and `<1 min` for a positive duration under
 one minute. Missing/invalid SOC or load, including zero load, produces an unknown
 estimate instead of an infinite duration.
 
@@ -163,7 +163,7 @@ absolute emergency SOC ≤ arbitrage reserve SOC
 | --- | --- | --- |
 | **Nominal battery capacity** | Fallback usable capacity until learning is ready. | Set 1.958 kWh for one module; use the installed usable capacity, not a marketing nominal total. |
 | **Absolute emergency SOC** | Native emergency floor requested during a confirmed grid outage; normal operation uses the arbitrage reserve. Native read-back does not prove backup-output cutoff. | Raise 10→20% if outage reserve is more valuable than arbitrage. |
-| **Arbitrage reserve SOC** | Planner's no-discharge floor. | Raise 20→35% before a storm; the optimizer keeps more backup but has less energy to sell against peak prices. |
+| **Arbitrage reserve SOC** | Native minimum. With an FBP1200 isolation switch, the planner leaves a further three percentage points for mains restoration. | Raise 20→35% before a storm; the optimizer keeps more backup but has less energy to sell against peak prices. |
 | **Maximum charge SOC** | Normal charge ceiling. | Lower 90→80% to reduce high-SOC dwell time; it may skip otherwise profitable evening coverage. |
 | **Maximum AC charge power** | Maximum power budget used for charging. | FOSSiBOT and legacy entries use the configured range. EcoFlow uses the selected EF BLE AC Charging Speed number's W or kW unit, native minimum, maximum, and step; if no writable control is selected, this setting is unavailable and charging is disabled. |
 | **Maximum discharge power** | Planner power cap; EcoFlow BLE has no native AC output wattage limit control. | The EcoFlow range cannot exceed the rated output entered during setup. |

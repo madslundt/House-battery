@@ -15,7 +15,7 @@ def forecast_runtime(
     schedules: list[dict[str, Any]],
     predict: Callable[[datetime, datetime], tuple[float, float] | None],
 ) -> dict[str, Any]:
-    """Integrate real elapsed time to reserve, ignoring future grid charging."""
+    """Integrate real elapsed time to the discharge floor, ignoring future grid charging."""
     if soc is None or not 0 <= soc <= 100:
         return {"status": "unavailable", "hours": None}
     start = now.astimezone(UTC)
@@ -32,7 +32,7 @@ def forecast_runtime(
     edge = start.replace(minute=start.minute // 15 * 15, second=0, microsecond=0)
     while (edge := edge + timedelta(minutes=15)) < end:
         edges.add(edge)
-    remaining = max(0, soc - settings.reserve_soc) / 100 * settings.capacity_wh
+    remaining = max(0, soc - settings.discharge_floor_soc) / 100 * settings.capacity_wh
     remaining *= sqrt(settings.round_trip_efficiency)
     cursor = start
     for edge in sorted(edges):

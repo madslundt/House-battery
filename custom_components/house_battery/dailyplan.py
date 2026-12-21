@@ -171,6 +171,7 @@ def _history_locked_at_price_boundaries(
     tz: timezone,
     discharge_enabled: bool,
     charge_enabled: bool,
+    recover_reserve: bool,
 ) -> tuple[list[PlannedSlot], datetime]:
     """Keep the immutable past and freeze the current price interval as one slot.
 
@@ -209,9 +210,11 @@ def _history_locked_at_price_boundaries(
             straddling, charge_target_soc=ceil(straddling.soc_end)
         )
     frozen = _prorate_head(straddling, cutoff, day_start, horizon_end, tz)
-    if straddling.action is Action.BATTERY and not discharge_enabled:
-        # A safety lock ends the published discharge immediately. Preserve its
-        # past head, then accept the fresh non-discharge plan from the cutoff.
+    if (straddling.action is Action.BATTERY and not discharge_enabled) or (
+        straddling.action is Action.GRID and recover_reserve
+    ):
+        # End a held discharge or grid wait at the physical intervention.
+        # Retain the executed head and accept the new plan from the cutoff.
         if frozen is not None:
             kept.append(frozen)
         kept.sort(key=lambda s: s.start)
@@ -386,6 +389,7 @@ def reconcile_daily_plan(
     horizon_end: datetime,
     discharge_enabled: bool = True,
     charge_enabled: bool = True,
+    recover_reserve: bool = False,
 ) -> DailyPlan:
     """Rebuild the timeline from ``day_start`` to ``horizon_end`` at ``cutoff``.
 
@@ -417,7 +421,7 @@ def reconcile_daily_plan(
     else:
         history, interval_end = _history_locked_at_price_boundaries(
             existing.slots, future_slots, cutoff, day_start, horizon_end, tz,
-            discharge_enabled, charge_enabled,
+            discharge_enabled, charge_enabled, recover_reserve,
         )
     future = _future_from_price_boundary(
         future_slots, interval_end, day_start, horizon_end, tz

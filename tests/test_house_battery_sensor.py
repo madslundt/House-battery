@@ -119,18 +119,18 @@ def test_runtime_updates_from_live_load_even_while_grid_supplies_it():
         coord.runtime.settings.update(capacity_kwh=2, reserve_soc=20, round_trip_efficiency=81)
         client.soc = 80
         status = await coord._async_update_data()
-        assert status["battery_runtime_hours"] == pytest.approx(4.32)
+        assert status["battery_runtime_hours"] == pytest.approx(4.104)
         assert status["battery_runtime_reserve_soc"] == 20
         # Legacy flow samples cannot calibrate a direct-local installation.
         for _ in range(5):
             coord.runtime.battery_learner.add_capacity_sample(1800)
             coord.runtime.battery_learner.add_efficiency_sample(0.64)
         status = await coord._async_update_data()
-        assert status["battery_runtime_hours"] == pytest.approx(4.32)
+        assert status["battery_runtime_hours"] == pytest.approx(4.104)
         # A price-feed failure must not erase an otherwise valid physical estimate.
         hass.states.async_remove("sensor.prices")
         status = await coord._async_update_data()
-        assert status["battery_runtime_hours"] == pytest.approx(4.32)
+        assert status["battery_runtime_hours"] == pytest.approx(4.104)
         client.unavailable = True
         status = await coord._async_update_data()
         assert status["battery_runtime_hours"] is None
@@ -431,8 +431,10 @@ def test_forecast_runtime_follows_declared_load_and_stops_at_power_limit():
             "end": (now + timedelta(hours=4)).isoformat(), "additional_w": 250,
         }]
         data = await coord._async_update_data()
-        assert data["battery_runtime_hours"] == pytest.approx(1.8)
-        assert data["forecast_runtime"]["hours"] == pytest.approx(1.15, abs=.005)
+        # 470 Wh above the isolated 23% handover, 423 Wh after losses.
+        assert data["discharge_floor_soc"] == 23
+        assert data["battery_runtime_hours"] == pytest.approx(1.692)
+        assert data["forecast_runtime"]["hours"] == pytest.approx(1.096, abs=.005)
         coord.runtime.scheduled_loads[0]["additional_w"] = 900
         data = await coord._async_update_data()
         assert data["forecast_runtime"]["status"] == "power_limit"

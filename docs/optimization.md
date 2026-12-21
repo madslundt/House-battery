@@ -42,14 +42,32 @@ installations can opt into [charge calibration](#charge-calibration). The
 device still receives the configured setpoint. Standby drain and separate
 leg efficiencies remain outside this model.
 
-If observed SOC is below **Arbitrage reserve SOC**, restoring the reserve is
-required even when that purchase cannot pay for itself through arbitrage. The
-planner chooses the cheapest feasible recovery within the contiguous known-price
-horizon, accounting for losses, power limits, and any held current interval.
-Cheaper forecast prices cannot postpone recovery beyond confirmed prices. If
-the known horizon is too short to restore the reserve, the plan recovers as much
-as physically possible. Optional charging and cycling above the reserve still
-use the normal profit rules. Recovery can make reported plan savings negative.
+### Low-charge protection
+
+On a direct-local FBP1200 with a grid isolation switch, the planner leaves
+three percentage points above **Arbitrage reserve SOC** for the return to
+mains, capped at the configured charge target. With a 15% reserve the
+discharge floor is 18%. The native minimum remains 15%. A fresh reading at
+or below the discharge floor requests mains before the planner runs, even
+during a battery override. During a telemetry interruption, a last accepted
+reading within three more points of the floor also triggers mains restoration
+when grid availability is confirmed and automatic control is authorized.
+A rejected reading never authorizes charging. An empty pack can report
+standby input or charging while still at 0%. Startup confirmation, checks for
+implausible changes and rejection of active discharge at zero still apply.
+
+Below the configured reserve, automatic planning for this setup gives
+recovery priority over price. A discharging inverter returns to grid first.
+Once idle, the next healthy refresh can interrupt a held grid interval and
+start charging at the first feasible known price. A short recovery slot uses
+a native ceiling just above reserve unless more energy is planned. Manual
+overrides, the startup check, power limits and fault handling still apply.
+This margin cannot guarantee uninterrupted output if SOC changes abruptly.
+
+For other setups the planner restores reserve at the cheapest feasible time
+within the contiguous known-price horizon, respecting the current interval.
+If the horizon is too short, the plan recovers as much as physically possible.
+Recovery can make reported plan savings negative.
 
 Charging may use a lower native SOC ceiling when that is enough for a profitable
 peak. The planner considers integer ceilings supported by the device; legacy
@@ -67,7 +85,7 @@ The switching cost discourages routine chattering. A partial first price slot
 continues the current action through its tariff boundary. During automatic
 operation, the integration applies the arbitrage reserve as the inverter's
 native minimum SOC before changing modes. Actual SOC independently ends a held
-discharge at the reserve and requests mains restoration. Native read-back does
+discharge at the applicable discharge floor and requests mains restoration. Native read-back does
 not establish a separate backup-output cutoff while mains are isolated. The
 lower absolute emergency SOC is requested only for a confirmed grid outage;
 ordinary safe requests and data faults preserve the arbitrage reserve.

@@ -57,7 +57,7 @@ def _execute(
 ) -> None:
     efficiency = sqrt(plant.round_trip_efficiency)
     start = case.stored_wh
-    reserve = plant.capacity_wh * plant.reserve_soc / 100
+    reserve = plant.capacity_wh * plant.discharge_floor_soc / 100
     upper = plant.capacity_wh * target_soc / 100
     charge = discharge = 0.0
     if action is Action.CHARGE:

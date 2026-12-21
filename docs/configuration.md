@@ -263,9 +263,10 @@ absolute emergency SOC ≤ arbitrage reserve SOC
   physical grid outage. Safe/outage commands write it to the native minimum
   and the custom slot. Register read-back does not prove that the separate
   off-grid AC output obeys this floor; verify that behavior during commissioning.
-- **Arbitrage reserve SOC**: normal planning and commanded discharge floor.
-  Measured SOC at or below this value overrides held battery slots and manual
-  battery overrides, requests mains reconnection, and commands Grid/Idle.
+- **Arbitrage reserve SOC**: native minimum during normal operation.
+  An isolated FBP1200 ends planned and forced discharge three percentage
+  points earlier and prioritizes [reserve recovery](optimization.md#low-charge-protection)
+  below the configured reserve.
   Faults, missing prices, and unknown grid availability preserve this reserve;
   they do not release the emergency buffer.
 - Direct-local mode commands disable all fifteen unused schedule slots and
@@ -288,7 +289,7 @@ verified at the physical device.
 | `BOOTSTRAP` | Awaiting usable telemetry/price horizon. | No economic command. |
 | `SHADOW` | Plan is valid but commissioning or automatic control is off. | Plan only; no writes. |
 | `ACTIVE` | Commissioned and automatic control is on. | Writes local limits/mode with read-back. |
-| `RECOVERING` | The direct local TCP connection has been unavailable for less than two minutes. | Pauses inverter writes, restores the configured mains-input plug, and retains the automatic-control switch. A fresh, valid local frame resumes `ACTIVE`; two minutes of loss becomes `DEGRADED`. |
+| `RECOVERING` | The direct local TCP connection has been unavailable for less than two minutes. | Pauses inverter writes, restores the configured mains-input plug near the discharge floor, and retains the automatic-control switch. A fresh, valid local frame resumes `ACTIVE`; two minutes of loss becomes `DEGRADED`. |
 | `DEGRADED` | A required input is stale, invalid, faulted, offline, or prices cannot yield a plan. | Requests safe mode and retries on each refresh. Automatic control stays armed and resumes after health recovers. |
 | `OUTAGE` | Physical grid signal explicitly reports no mains. | Clears the plan and requests safe mode with the absolute emergency floor. Unknown grid availability is a fault and preserves the arbitrage reserve. |
 

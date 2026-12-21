@@ -8,7 +8,11 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
-from .capabilities import ControlCapabilities
+from .capabilities import (
+    ControlCapabilities,
+    DeliveryTopology,
+    isolated_discharge_floor,
+)
 
 POLICY_ADJUSTMENTS = (
     "profit_minus_0.05", "profit_plus_0.05", "terminal_floor_minus_5pct",
@@ -82,6 +86,13 @@ class PlannerSettings:
 
     policy_adjustment: str | None = None
 
+    @property
+    def discharge_floor_soc(self) -> float:
+        """Leave a handover buffer when the entire load relies on backup output."""
+        if self.control_capabilities.topology is DeliveryTopology.MAINS_ISOLATED:
+            return isolated_discharge_floor(self.reserve_soc, self.target_soc)
+        return self.reserve_soc
+
     def validate(self) -> None:
         self.control_capabilities.validate()
         if self.policy_adjustment is not None and self.policy_adjustment not in POLICY_ADJUSTMENTS:
@@ -119,7 +130,7 @@ class PlannerSettings:
 def estimate_battery_runtime_hours(
     soc: float | None, load_w: float | None, settings: PlannerSettings
 ) -> float | None:
-    """Estimate constant-load runtime to reserve using the planner's loss model.
+    """Estimate constant-load runtime to the discharge floor using the planner's loss model.
 
     This is independent of current charge/discharge mode and the tariff plan.
     Zero or missing load has no finite runtime estimate.
@@ -138,7 +149,7 @@ def estimate_battery_runtime_hours(
         or not 0 < settings.round_trip_efficiency <= 1
     ):
         return None
-    usable_wh = settings.capacity_wh * max(0.0, soc - settings.reserve_soc) / 100
+    usable_wh = settings.capacity_wh * max(0.0, soc - settings.discharge_floor_soc) / 100
     return usable_wh * math.sqrt(settings.round_trip_efficiency) / load_w
 
 

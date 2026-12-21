@@ -29,7 +29,11 @@ from homeassistant.util import dt as dt_util
 from .accounting import calendar_period_bounds
 from .actuator import LocalControlAdapter, soc_control_problems
 from .adaptive import adaptive_policy, plan_economics
-from .capabilities import ControlCapabilities
+from .capabilities import (
+    ISOLATED_HANDOVER_MARGIN_PCT,
+    ControlCapabilities,
+    isolated_discharge_floor,
+)
 from .const import (
     CONF_ACCOUNTING_LOAD_POWER,
     CONF_APPLY_VALIDATED_TUNING,
@@ -1560,6 +1564,15 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             return f"{result}; writes resume automatically when health recovers"
         return result
 
+    async def _restore_low_soc_grid(self) -> bool | None:
+        """Restore only the input relay, before any economic work or grace period."""
+        if (self.runtime.execution_enabled and not self._unloading
+                and self.config.get(CONF_COMMISSIONED)
+                and self.config.get(CONF_GRID_ISOLATION_SWITCH)
+                and self._grid_available() is True):
+            return await self.actuator.async_set_grid_isolation(True)
+        return None
+
     async def _restore_grid_during_pause(self, result: str) -> str:
         """Restore mains independently of unavailable/paused inverter controls."""
         if (
@@ -1695,9 +1708,16 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         prior_rejections = self.runtime.measured_efficiency.recent_rejections
         self.runtime.prune(now)
         local_problem: str | None = None
+        low_soc_restore = None
         local_tcp_recovery_remaining: timedelta | None = None
         if self.local_client is not None:
             retryable_local_problem = False
+            last_soc = self._local_telemetry_validator.last_accepted_soc
+            floor = isolated_discharge_floor(
+                self.runtime.settings["reserve_soc"], self.runtime.settings["target_soc"]
+            )
+            # Leave a second margin if polling stops during discharge.
+            near_floor = last_soc is not None and last_soc <= floor + ISOLATED_HANDOVER_MARGIN_PCT
             try:
                 snapshot = await self.local_client.async_snapshot()
                 rejection = self._local_telemetry_validator.validate(snapshot, now)
@@ -1705,6 +1725,11 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # A spurious SOC sample can clear on the next independent read.
                     snapshot = await self.local_client.async_snapshot()
                     rejection = self._local_telemetry_validator.validate(snapshot, now)
+                # Do not wait for control reads, price processing or a solver
+                # run. A repeated bad read near the floor also warrants mains,
+                # but never authorize inverter commands from rejected telemetry.
+                if (rejection is None and snapshot.soc <= floor) or (rejection is not None and near_floor):
+                    low_soc_restore = await self._restore_low_soc_grid()
                 if rejection is not None:
                     self._local_snapshot = None
                     local_problem = f"battery local TCP telemetry rejected: {rejection.reason}"
@@ -1724,6 +1749,8 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 retryable_local_problem = True
                 self._consecutive_local_failures += 1
             if retryable_local_problem:
+                if near_floor and low_soc_restore is None:
+                    low_soc_restore = await self._restore_low_soc_grid()
                 if self._local_tcp_unavailable_since is None:
                     self._local_tcp_unavailable_since = now
                 elapsed = now - self._local_tcp_unavailable_since
@@ -1955,9 +1982,14 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 f"paused for up to {LOCAL_TCP_RECOVERY_GRACE.seconds // 60} minutes "
                 f"({remaining_seconds} seconds remaining): {local_problem}"
             )
-            # A brief missing read is not a mode change. In particular, leave
-            # the mains plug as it is so reconnecting can resume the same slot.
+            # Away from the discharge floor a brief missing read is not
+            # a mode change. Near empty the independent relay takes priority.
             command_result = "automatic writes paused during local TCP recovery grace period"
+            if low_soc_restore is not None:
+                command_result += (
+                    "; grid input confirmed on" if low_soc_restore
+                    else "; grid input could not be restored"
+                )
         elif soc is not None:
             try:
                 settings = self._settings()
@@ -1997,8 +2029,11 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                             else math.ceil(committed_slot.soc_end),
                         ),
                     )
-                current_discharge_allowed = settings.control_capabilities.discharge_load_feasible(
-                    settings.discharge_power_w, self._load_power()
+                current_discharge_allowed = (
+                    soc > settings.discharge_floor_soc
+                    and settings.control_capabilities.discharge_load_feasible(
+                        settings.discharge_power_w, self._load_power()
+                    )
                 )
                 # Numerical refinements can wait for the next price event;
                 # qualification withdrawal cannot retain an expired policy or
@@ -2021,6 +2056,9 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # while the selected model remains qualified. Coverage is
                     # an admission boundary; numeric refinements are not.
                     self._pattern_supported_intervals, settings.policy_adjustment,
+                    # Replan once the handover from discharge to grid is observed.
+                    self.is_direct_local and bool(self.config.get(CONF_GRID_ISOLATION_SWITCH))
+                    and soc < settings.reserve_soc and current_action is Action.BATTERY,
                 )
                 economic_key = planning_key(
                     slots, revision=revision, settings=settings,
@@ -2104,7 +2142,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 latest_soc = self._float(CONF_SOC)
                 if (
                     latest_soc is not None
-                    and latest_soc <= settings.reserve_soc < soc
+                    and latest_soc <= settings.discharge_floor_soc < soc
                 ):
                     # Bound HA sensors can report the floor while the worker
                     # runs. Rebuild just this interval from that observation
@@ -2191,7 +2229,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 horizon_end = (
                     self.plan.slots[-1].end if self.plan.slots else day_start
                 )
-                reserve_reached = soc <= effective_settings.reserve_soc
+                reserve_reached = soc <= effective_settings.discharge_floor_soc
                 previous_slot = self.runtime.daily_plan.slot_at(now)
                 reserve_plan_cut = (
                     reserve_reached
@@ -2214,6 +2252,12 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                             )
                         ),
                         charge_enabled=effective_settings.charge_enabled,
+                        recover_reserve=(
+                            soc < effective_settings.reserve_soc
+                            and self.plan.current_action is Action.CHARGE
+                            and self.is_direct_local and bool(self.config.get(CONF_GRID_ISOLATION_SWITCH))
+                            and self._override_action() is None
+                        ),
                     )
                     self._daily_plan_dirty = True
                 published_slot = self.runtime.daily_plan.slot_at(now)
@@ -2301,8 +2345,9 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                         # slot and a manual battery override immediately.
                         requested_action = Action.GRID
                         reason = (
-                            f"Actual SOC {soc:g}% is at or below reserve "
-                            f"{effective_settings.reserve_soc:g}%; restoring grid"
+                            f"Actual SOC {soc:g}% reached the discharge floor "
+                            f"{effective_settings.discharge_floor_soc:g}% "
+                            f"(reserve {effective_settings.reserve_soc:g}%). Restoring grid"
                         )
                     if requested_action is Action.CHARGE and not effective_settings.charge_enabled:
                         requested_action = Action.GRID
@@ -2512,6 +2557,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 soc, load_power, runtime_settings
             ),
             "battery_runtime_reserve_soc": runtime_settings.reserve_soc,
+            "discharge_floor_soc": runtime_settings.discharge_floor_soc,
             "grid_flow_power_w": meter_power,
             "grid_import_power_w": grid_import_power,
             "grid_export_power_w": export_w,

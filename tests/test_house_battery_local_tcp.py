@@ -758,3 +758,15 @@ def test_external_change_watch_requires_repeated_verified_conflicts():
     watch.observe(now + timedelta(minutes=4), {}, None)
     assert watch.observe(now + timedelta(minutes=5), equivalent, verified)["changes_24h"] == 3
     assert not watch.observe(now + timedelta(days=2), equivalent, verified)["suspected"]
+
+
+def test_depleted_battery_can_report_standby_input_and_start_recharging():
+    validator = FbpTelemetryValidator()
+    now = datetime(2026, 12, 21, 18, 45, tzinfo=UTC)
+    empty = FbpLocalSnapshot(0, 260, None, 51, 0, {"Storage_list": [{}]})
+    assert validator.validate(empty, now) is not None
+    assert validator.validate(empty, now + timedelta(seconds=71)) is None
+    charging = FbpLocalSnapshot(0, 260, None, 850, 0, {"Storage_list": [{}]})
+    assert validator.validate(charging, now + timedelta(seconds=142)) is None
+    discharging = FbpLocalSnapshot(0, 260, None, 0, 330, {"Storage_list": [{}]})
+    assert validator.validate(discharging, now + timedelta(seconds=213)) is not None

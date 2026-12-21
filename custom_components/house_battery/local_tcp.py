@@ -191,6 +191,11 @@ class FbpTelemetryValidator:
         self._last_accepted: FbpLocalSnapshot | None = None
         self._last_accepted_at: datetime | None = None
 
+    @property
+    def last_accepted_soc(self) -> float | None:
+        """Evidence for early mains restoration only, never a current SOC."""
+        return self._last_accepted.soc if self._last_accepted else None
+
     def validate(
         self, snapshot: FbpLocalSnapshot, now: datetime
     ) -> FbpTelemetryRejection | None:
@@ -204,10 +209,11 @@ class FbpTelemetryValidator:
             if previous_units and len(_storage_units(snapshot.raw)) < len(previous_units):
                 return FbpTelemetryRejection("Storage_list lost one or more battery units")
 
-        active_power = max(snapshot.charge_power_w, snapshot.discharge_power_w)
-        if snapshot.soc == 0 and active_power > _ACTIVE_POWER_W:
+        # AC standby input and the first moments of recharge are compatible
+        # with an empty pack. Keep the warmup and SOC jump checks below.
+        if snapshot.soc == 0 and snapshot.discharge_power_w > _ACTIVE_POWER_W:
             return FbpTelemetryRejection(
-                "SOC is zero while the battery reports active power",
+                "SOC is zero while the battery reports active discharge",
                 retryable=previous is not None,
             )
         if (
