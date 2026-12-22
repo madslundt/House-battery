@@ -71,7 +71,6 @@ def restore_settings(data: dict[str, Any]) -> PlannerSettings:
     if isinstance(values.get("control_capabilities"), dict):
         capabilities = dict(values["control_capabilities"])
         capabilities["topology"] = DeliveryTopology(capabilities["topology"])
-        capabilities["charge_curve"] = tuple(tuple(row) for row in capabilities.get("charge_curve", ()))
         values["control_capabilities"] = ControlCapabilities(**capabilities)
     settings = PlannerSettings(**values)
     settings.validate()

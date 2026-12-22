@@ -27,8 +27,7 @@ from house_battery.models import Action, PriceSlot
 from test_house_battery_cutoff_gate import coordinator
 
 
-@pytest.mark.parametrize("isolated", [False, True])
-def test_depleted_battery_handover_and_recovery_timing(monkeypatch, isolated):
+def test_depleted_battery_publishes_cheapest_known_recovery_and_keeps_current_grid(monkeypatch):
     import house_battery.coordinator as module
 
     now = datetime(2026, 10, 29, 21, 7, tzinfo=UTC)
@@ -40,8 +39,6 @@ def test_depleted_battery_handover_and_recovery_timing(monkeypatch, isolated):
 
     async def scenario():
         coord, client, hass, _ = await coordinator(now=now)
-        if not isolated:
-            coord.entry.data.pop("grid_isolation_switch_entity")
         client.soc = 1
         coord.runtime.settings.update({
             "reserve_soc": 10, "minimum_profit_dkk_per_kwh": 10,
@@ -68,28 +65,12 @@ def test_depleted_battery_handover_and_recovery_timing(monkeypatch, isolated):
         charges = [slot for slot in coord.runtime.daily_plan.slots
                    if slot.action is Action.CHARGE]
         assert len(charges) == 1
-        # The client still reports discharge. Stop it first. Isolated
-        # recovery takes the next slot even though a cheaper one follows.
-        assert charges[0].start == published.start + timedelta(minutes=15 if isolated else 30)
+        assert charges[0].start == published.start + timedelta(minutes=30)
         assert "Restore reserve" in charges[0].reason
         assert coord.runtime.daily_plan.slots[-1].soc_end >= 10
         assert all(slot.battery_discharge_wh == 0 for slot in coord.plan.slots)
         assert not any(call[:2] == ("mode", "Charge") for call in client.calls)
         assert hass.states.get("switch.grid_input").state == "on"
-
-        async def idle_controls():
-            return {"3000": "1", "3030": "1", "3023": "10", "3024": "90",
-                    "3003": "1,00:00,23:59,0,0,6,5,0,0,90,10"}
-
-        async def idle_snapshot():
-            return idle
-
-        idle = replace(await client.async_snapshot(), discharge_power_w=0)
-        client.async_read_controls = idle_controls
-        client.async_snapshot = idle_snapshot
-        resumed = await coord._async_update_data()
-        assert resumed["executable_slot"]["action"] == ("charge" if isolated else "grid")
-        assert any(call[:2] == ("mode", "Charge") for call in client.calls) is isolated
 
     monkeypatch.setattr(module, "datetime", Clock)
     asyncio.run(scenario())

@@ -36,38 +36,21 @@ Fresh measured load can cancel the current discharge while later intervals
 remain eligible. Conservative SOC discretization is reported separately as
 `planning_rounding_loss_wh`, not as delivered energy or a measured battery loss.
 
-By default charging uses a combined input budget. The planner subtracts the
-predicted connected load from the configured charging power. Direct-local
-installations can opt into [charge calibration](#charge-calibration). The
-device still receives the configured setpoint. Standby drain and separate
-leg efficiencies remain outside this model.
+Charging retains its existing combined-input planning convention. Whether the
+FBP1200 custom charging setpoint has exactly that physical meaning still needs
+independent input/output measurements; `control_capabilities` reports the
+unverified semantics. Standby drain, separate leg efficiencies and taper curves
+are not inferred from a single round-trip ratio. Accepted efficiency windows
+now retain topology, durations and load/power ranges to support that analysis.
 
-### Low-charge protection
-
-On a direct-local FBP1200 with a grid isolation switch, the planner leaves
-three percentage points above **Arbitrage reserve SOC** for the return to
-mains, capped at the configured charge target. With a 15% reserve the
-discharge floor is 18%. The native minimum remains 15%. A fresh reading at
-or below the discharge floor requests mains before the planner runs, even
-during a battery override. During a telemetry interruption, a last accepted
-reading within three more points of the floor also triggers mains restoration
-when grid availability is confirmed and automatic control is authorized.
-A rejected reading never authorizes charging. An empty pack can report
-standby input or charging while still at 0%. Startup confirmation, checks for
-implausible changes and rejection of active discharge at zero still apply.
-
-Below the configured reserve, automatic planning for this setup gives
-recovery priority over price. A discharging inverter returns to grid first.
-Once idle, the next healthy refresh can interrupt a held grid interval and
-start charging at the first feasible known price. A short recovery slot uses
-a native ceiling just above reserve unless more energy is planned. Manual
-overrides, the startup check, power limits and fault handling still apply.
-This margin cannot guarantee uninterrupted output if SOC changes abruptly.
-
-For other setups the planner restores reserve at the cheapest feasible time
-within the contiguous known-price horizon, respecting the current interval.
-If the horizon is too short, the plan recovers as much as physically possible.
-Recovery can make reported plan savings negative.
+If observed SOC is below **Arbitrage reserve SOC**, restoring the reserve is
+required even when that purchase cannot pay for itself through arbitrage. The
+planner chooses the cheapest feasible recovery within the contiguous known-price
+horizon, accounting for losses, power limits, and any held current interval.
+Cheaper forecast prices cannot postpone recovery beyond confirmed prices. If
+the known horizon is too short to restore the reserve, the plan recovers as much
+as physically possible. Optional charging and cycling above the reserve still
+use the normal profit rules. Recovery can make reported plan savings negative.
 
 Charging may use a lower native SOC ceiling when that is enough for a profitable
 peak. The planner considers integer ceilings supported by the device; legacy
@@ -85,7 +68,7 @@ The switching cost discourages routine chattering. A partial first price slot
 continues the current action through its tariff boundary. During automatic
 operation, the integration applies the arbitrage reserve as the inverter's
 native minimum SOC before changing modes. Actual SOC independently ends a held
-discharge at the applicable discharge floor and requests mains restoration. Native read-back does
+discharge at the reserve and requests mains restoration. Native read-back does
 not establish a separate backup-output cutoff while mains are isolated. The
 lower absolute emergency SOC is requested only for a confirmed grid outage;
 ordinary safe requests and data faults preserve the arbitrage reserve.
@@ -180,66 +163,6 @@ the current horizon's electricity-bill benefit from modeled costs; bill savings
 do not include terminal credit for energy left in the battery. Compare these
 components when assessing a plan rather than treating expected future energy
 value as cash already earned.
-
-## Charge calibration
-
-For direct-local batteries, **Optimizer state → charge_calibration** compares
-measured SOC gain against the default model in percentage points per hour.
-The comparison uses continuous five-minute windows of verified automatic
-charging with stable load and a positive SOC change. A gap over 100 seconds,
-a changed mode or ceiling, a power-setting change, a manual override or an
-interrupted session breaks the window. Only completed samples survive restart.
-The learner keeps up to 1,024 samples for 30 days.
-
-An independent meter on the battery's AC input distinguishes a combined
-budget from a charge-only setpoint. At least eight metered windows below 80%
-SOC over three dates must span at least 100 W of load variation. The most
-recent date and the earlier dates must independently agree with the meter
-interpretation and the observed SOC change. SOC alone cannot change a plan.
-
-When **Use independently measured charge rates in planning** is enabled,
-the planner applies qualified rates up to the configured setpoint and
-aggregate AC input limit. It integrates time across the 80%, 90% and 95%
-SOC boundaries. Each rate needs six stable windows across three dates in
-its own temperature band. These bands are below 5 °C, 5 to below 15 °C,
-15 °C and above, or unknown when there is no temperature binding. Warm or
-unbound observations establish the baseline. An unlearned higher SOC band
-retains the preceding rate. Missing or stale required telemetry and expired
-evidence restore the default model. No native power or SOC setting is raised.
-
-## Policy tuning
-
-**Adaptive planning** runs an automatic comparison in the background once
-per UTC day when enough replay data has accumulated. **Optimizer state →
-policy_tuning** reports the result. Run the same selection offline with
-
-```bash
-.venv/bin/python scripts/replay_policies.py /path/to/evidence.json --tune
-```
-
-The comparison freezes the first issued forecast in each six-hour UTC block.
-It scores the resulting actions against measured demand and prices, accounting
-for losses, wear, switching and ending inventory at a common nonnegative
-median forecast price. It excludes incomplete blocks, interruptions, changes
-in settings and gaps in issued plans longer than one second. A day needs
-at least three qualifying blocks. These short simulations do not reproduce
-every rolling replan or establish realized household savings.
-
-The trial compares a 0.05 DKK/kWh increase or decrease in the profit hurdle,
-a 5% change in either direction to the terminal price floor, and an extra
-50 W of predicted load in the most expensive quartile of slots. It considers
-up to 14 matching days, selecting on at least five and validating on the last
-two. Both groups must show a gain of at least 0.01 DKK and 0.5% of absolute
-daily baseline costs, with wins on at least 60% of differing days and at
-least two differing days. A failed validation leaves the baseline in place.
-
-**Apply validated policy tuning** is a separate direct-local option, off by
-default. Application also requires active matched-SOC adaptation, matching
-source and planning settings, no manual override, and validation data at most
-two UTC dates old. One adjustment can apply at a time. It never compounds or
-rewrites manual settings. A zero hurdle cannot be reduced further. A fresh
-comparison runs after restart. Disabling either option restores the baseline
-for subsequent plans. Published in-progress tariff commitments still apply.
 
 ## Battery sizing
 

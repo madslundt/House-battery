@@ -493,7 +493,6 @@ class FbpSystemStateSensor(Fbp1200Entity, SensorEntity):
             "healthy",
             "execution_enabled",
             "backup_cutoff_verified",
-            "discharge_floor_soc",
             "battery_discharge_blocked",
             "battery_discharge_blocked_reason",
             "commissioned",
@@ -504,9 +503,6 @@ class FbpSystemStateSensor(Fbp1200Entity, SensorEntity):
             "load_forecast_status",
             "issued_load_forecast_accuracy",
             "policy_replay_evidence",
-            "policy_tuning",
-            "competing_control",
-            "charge_calibration",
             "planning_evidence_error",
             "price_input_diagnostics",
             "price_patterns",
@@ -555,8 +551,6 @@ class FbpBatteryRuntimeSensor(Fbp1200Entity, SensorEntity):
             "soc": data.get("soc"),
             "load_power_w": data.get("load_power_w"),
             "reserve_soc": data.get("battery_runtime_reserve_soc"),
-            **({"discharge_floor_soc": data["discharge_floor_soc"]} if "discharge_floor_soc" in data else {}),
-            **({"forecast": data["forecast_runtime"]} if "forecast_runtime" in data else {}),
         }
 
 

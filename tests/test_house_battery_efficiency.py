@@ -35,12 +35,12 @@ class Trace:
         if self.relay_state != relay:
             self.relay_state = relay
             self.relay_changed_at = self.now
-        sample = {
-            "soc": soc, "grid_power_w": grid_w + charge_w, "ac_limit_w": 1200,
-            "load_power_w": load_w, "activity": activity, "healthy": healthy,
-            "relay_state": relay, "relay_changed_at": self.relay_changed_at,
-            "reported_charge_power_w": reported_charge_w, "delivery_topology": "mains_isolated",
-        }
+        sample = dict(
+            soc=soc, grid_power_w=grid_w + charge_w, ac_limit_w=1200,
+            load_power_w=load_w, activity=activity, healthy=healthy,
+            relay_state=relay, relay_changed_at=self.relay_changed_at,
+            reported_charge_power_w=reported_charge_w, delivery_topology="mains_isolated",
+        )
         if self.edit_sample:
             self.edit_sample(sample)
         self.model.observe(self.now, **sample)
@@ -466,7 +466,7 @@ def test_three_consistent_bounded_cycles_qualify_and_damaged_evidence_cannot_res
 def test_three_interrupted_cycles_need_consistent_uncertainty_ranges():
     trace = Trace()
     for delivered in (240, 250, 260):
-        def edit(sample, delivered=delivered):
+        def edit(sample):
             _interrupted_charge(sample, "telemetry_dropout")
             if sample["activity"] == "discharging":
                 sample["load_power_w"] = delivered

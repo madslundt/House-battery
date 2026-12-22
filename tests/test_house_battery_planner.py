@@ -884,19 +884,3 @@ def test_no_banking_through_horizon_end_evening_peak() -> None:
     assert plan.realized_savings_dkk > 0
     # Ending well below target confirms the energy was spent, not banked full.
     assert plan.slots[-1].soc_end < 60
-
-
-def test_isolated_load_keeps_handover_margin_before_the_last_expensive_quarter():
-    from house_battery.capabilities import ControlCapabilities
-
-    policy = settings(
-        capacity_wh=3916, reserve_soc=15, round_trip_efficiency=.8,
-        control_capabilities=ControlCapabilities.direct_local(mains_isolated=True),
-    )
-    plan = optimize(
-        slots([3.41, 1.65], load_w=267), now=BASE, soc=19, settings=policy,
-        current_action=Action.BATTERY,
-    )
-    assert plan.slots[0].action is Action.GRID
-    assert plan.slots[0].battery_discharge_wh == 0
-    assert plan.slots[0].battery_charge_wh == 0

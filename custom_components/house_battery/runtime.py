@@ -11,7 +11,6 @@ from homeassistant.helpers.storage import Store
 
 from .accounting import EnergyLedger, IntervalAccumulator
 from .actual_history import ActualDailyHistory
-from .charge_learning import ChargeLearning
 from .const import (
     DECISION_HISTORY_LIMIT,
     DEFAULT_SETTINGS,
@@ -39,7 +38,6 @@ class RuntimeState:
     load_learner_source: str | None = None
     load_forecast_evidence: LoadForecastEvidence = field(default_factory=LoadForecastEvidence)
     replay_history: ReplayHistory = field(default_factory=ReplayHistory)
-    charge_learning: ChargeLearning = field(default_factory=ChargeLearning)
     battery_learner: BatteryLearner = field(default_factory=BatteryLearner)
     battery_learner_source: str | None = None
     measured_efficiency: MatchedSocEfficiency = field(default_factory=MatchedSocEfficiency)
@@ -101,7 +99,6 @@ class RuntimeState:
         except (ZoneInfoNotFoundError, ValueError):
             local_now = now
         self.actual_history.prune(local_now)
-        self.charge_learning.prune(now)
         self.measured_efficiency.prune(now)
         self.sizing_history.prune(now)
         self.adaptive_history = [
@@ -166,7 +163,6 @@ class RuntimeState:
             "replay_history": self.replay_history.as_storage_dict(),
             "battery_learner": self.battery_learner.as_dict(),
             "battery_learner_source": self.battery_learner_source,
-            "charge_learning": self.charge_learning.as_dict(),
             "measured_efficiency": self.measured_efficiency.as_dict(),
             "ledger": self.ledger.as_dict(),
             "accounting_interval": (
@@ -215,7 +211,6 @@ class RuntimeState:
             "load_forecast_evidence": self.load_forecast_evidence.as_dict(),
             "replay": self.replay_history.export(compact=compact_replay),
             "battery_model": self.battery_learner.as_dict(),
-            "charge_learning": self.charge_learning.as_dict(),
             "efficiency_model": self.measured_efficiency.as_dict(),
             "ledger": self.ledger.as_dict(),
             "actual_history": self.actual_history.as_dict(),
@@ -278,7 +273,6 @@ class RuntimeState:
                 if is_legacy
                 else BatteryLearner.from_dict(data.get("battery_learner", {}))
             ),
-            charge_learning=ChargeLearning.from_dict(data.get("charge_learning")),
             measured_efficiency=MatchedSocEfficiency.from_dict(
                 data.get("measured_efficiency", {})
             ),

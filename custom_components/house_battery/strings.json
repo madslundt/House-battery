@@ -135,20 +135,12 @@
           "grid_isolation_switch_entity": "Grid input isolation switch (optional for FOSSiBOT, required for EcoFlow)",
           "minimum_soc_control_entity": "Discharge limit control (required for automatic control)",
           "maximum_soc_control_entity": "Charge limit control (required for automatic control)",
-          "battery_input_meter_entity": "Dedicated battery AC input meter (W, optional)",
-          "battery_temperature_entity": "Battery temperature (°C, optional)",
-          "apply_validated_tuning": "Apply validated policy tuning",
-          "use_charge_calibration": "Use independently measured charge rates in planning",
           "commissioned": "I verified local control, read-back, limits, wiring, and legal export settings",
           "efficiency_grid_power_entity": "Efficiency measurement grid power",
           "ecoflow_ac_port_switch_entity": "AC Port switch"
         },
         "data_description": {
           "efficiency_grid_power_entity": "Optional true active power in W. Prefer the Watts Live phase supplying the battery; do not use an inaccurate smart-plug reading. Shared-meter measurements with unstable competing loads are rejected, and planning keeps the fallback until enough reliable matched-SOC periods agree.",
-          "battery_input_meter_entity": "Use a separate active power meter covering the entire battery input including pass-through load. A whole-house or shared phase meter is unsuitable.",
-          "battery_temperature_entity": "Use a battery cell or pack temperature sensor. The charge model falls back if this configured sensor is stale.",
-          "apply_validated_tuning": "Off by default. Allow Adaptive planning to apply one tested adjustment to profitability, terminal value or peak demand. Requires qualified efficiency and fresh validation.",
-          "use_charge_calibration": "Off by default. Requires qualified measurements across multiple days. Device setpoints and SOC limits stay unchanged.",
           "ecoflow_ac_port_switch_entity": "For EcoFlow BLE devices, AC output stays enabled during Grid, Charge, and Safe modes for pass-through. Grid mode holds SOC only when the device's native charge and discharge limits permit it; if grid connection would force charging, the command is rejected before switching. Battery mode applies the configured reserve.",
           "grid_isolation_switch_entity": "For EcoFlow, this transfer switch must be configured. It is turned off in Battery mode and on in Grid, Charge, and Safe modes."
         }

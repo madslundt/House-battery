@@ -29,18 +29,11 @@ from homeassistant.util import dt as dt_util
 from .accounting import calendar_period_bounds
 from .actuator import LocalControlAdapter, soc_control_problems
 from .adaptive import adaptive_policy, plan_economics
-from .capabilities import (
-    ISOLATED_HANDOVER_MARGIN_PCT,
-    ControlCapabilities,
-    isolated_discharge_floor,
-)
+from .capabilities import ControlCapabilities
 from .const import (
     CONF_ACCOUNTING_LOAD_POWER,
-    CONF_APPLY_VALIDATED_TUNING,
     CONF_BATTERY_CHARGE_POWER,
     CONF_BATTERY_DISCHARGE_POWER,
-    CONF_BATTERY_INPUT_METER,
-    CONF_BATTERY_TEMPERATURE,
     CONF_CHARGE_POWER_CONTROL,
     CONF_COMMISSIONED,
     CONF_DEVICE_TYPE,
@@ -58,7 +51,6 @@ from .const import (
     CONF_PRICE_FORECAST_ENTITIES,
     CONF_PRICE_FORECAST_ENTITY,
     CONF_SOC,
-    CONF_USE_CHARGE_CALIBRATION,
     DECISION_HISTORY_LIMIT,
     DEFAULT_PORT,
     DEVICE_ECOFLOW,
@@ -98,11 +90,9 @@ from .forecast import (
 )
 from .forecast_calibration import calibrate_forecast
 from .forecast_plan import build_forecast_plan
-from .forecast_runtime import forecast_runtime
 from .health import fresh_numeric_value, get_health_problems
 from .learning import BatteryLearner, LoadLearner
 from .local_tcp import (
-    ControlWatch,
     FbpLocalSnapshot,
     FbpLocalTcpClient,
     FbpTelemetryValidator,
@@ -150,10 +140,8 @@ from .price import (
     is_forecast_data,
     normalize_price_rows,
 )
-from .replay import ReplayHistory
 from .runtime import RuntimeState, RuntimeStore
 from .sizing import assess_sizing, sizing_prerequisites
-from .tuning import eligible_adjustment, tune_history
 
 _LOGGER = logging.getLogger(__name__)
 _BAD_STATES = {"unknown", "unavailable", "none", ""}
@@ -203,9 +191,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._forecast_adaptation: dict[str, Any] = {}
         self._adaptation: dict[str, Any] = {}
         self._adaptation_dirty = False
-        self._tuning_task: asyncio.Task | None = None
-        self._tuning_date: str | None = None
-        self._tuning_report: dict[str, Any] = {"status": "learning", "applied": False}
         self._sizing_task: asyncio.Task | None = None
         self._sizing_request_key: str | None = None
         self._sizing_retry_after: datetime | None = None
@@ -235,8 +220,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Persistent export latch blocks inverter writes but preserves the
         # user's automatic-control authorization until they reset it.
         self._local_controls: dict[str, str] = {}
-        self._control_watch = ControlWatch()
-        self._charge_calibration: dict[str, Any] = {"active": False}
         self._local_telemetry_validator = FbpTelemetryValidator()
         self._local_tcp_unavailable_since: datetime | None = None
         self._consecutive_local_failures = 0
@@ -1064,73 +1047,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _learned_capacity_wh(self) -> float | None:
         return self.runtime.battery_learner.learned_capacity_wh if self._balanced_learning_supported else None
 
-    def _observe_charging(self, now: datetime, healthy: bool, efficiency: float) -> bool:
-        """Learn only while the previous verified charging command is still in effect."""
-        self._charge_calibration = {"active": False}
-        if not self.is_direct_local:
-            return False
-        config = self.config
-        values = self.runtime.settings
-        model = self.runtime.charge_learning
-        meter_id = config.get(CONF_BATTERY_INPUT_METER)
-        temp_id = config.get(CONF_BATTERY_TEMPERATURE)
-        limit = self._local_snapshot.ac_measurement_limit_w if self._local_snapshot else None
-        if limit is None:
-            model.reset_window()
-            return False
-        scope = sha256(repr((
-            self._sizing_source(), meter_id, temp_id, limit,
-            values["capacity_kwh"], values["charge_power_w"],
-        )).encode()).hexdigest()
-        model.configure(scope)
-        meter = self._efficiency_value(CONF_BATTERY_INPUT_METER, now, "W")
-        if (meter_id in (config.get(CONF_GRID_IMPORT_POWER), config.get(CONF_ACCOUNTING_LOAD_POWER))
-                or meter is not None and not 0 <= meter <= limit):
-            meter = None
-        temp = self._efficiency_value(CONF_BATTERY_TEMPERATURE, now, "°C")
-        if temp is not None and not -40 <= temp <= 80:
-            temp = None
-        inputs_ok = not temp_id or temp is not None
-        load = self._load_power()
-        target = _control_number(self._local_controls, "3024")
-        changed = False
-        if (healthy and inputs_ok and self.runtime.execution_enabled
-                and self._override_action() is None and self._observed_local_mode == "Charge"
-                and self._control_watch.matches(self._local_controls)
-                and load is not None and target is not None
-                and target >= values["target_soc"]
-                and self._local_controls["3003"].split(",")[3].strip() == str(-round(values["charge_power_w"]))):
-            changed = model.observe(
-                now, scope=scope, soc=self._local_snapshot.soc, target=target,
-                setpoint_w=values["charge_power_w"], load_w=load, temperature=temp,
-                input_w=meter, ac_limit_w=limit, capacity_wh=values["capacity_kwh"] * 1000,
-                efficiency=efficiency,
-            )
-        else:
-            model.reset_window()
-        summary = model.summary(now, temp)
-        enabled = config.get(CONF_USE_CHARGE_CALIBRATION) is True
-        summary.update(
-            enabled=enabled, ac_input_limit_w=limit, meter_available=meter is not None,
-            active=enabled and inputs_ok and meter is not None and summary["semantics"] != "unverified"
-            and 0 in summary["charge_fractions"],
-        )
-        self._charge_calibration = summary
-        return changed
-
-    def _direct_capabilities(self) -> ControlCapabilities:
-        caps = ControlCapabilities.direct_local(
-            mains_isolated=bool(self.config.get(CONF_GRID_ISOLATION_SWITCH))
-        )
-        summary = self._charge_calibration
-        if not summary["active"]:
-            return caps
-        return replace(
-            caps, charge_power_semantics=summary["semantics"],
-            ac_input_limit_w=summary["ac_input_limit_w"],
-            charge_curve=tuple(sorted(summary["charge_fractions"].items())),
-        )
-
     def _settings(self) -> PlannerSettings:
         values = self.runtime.settings
         capacity = (
@@ -1167,7 +1083,9 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             partial_charge_targets=self._partial_charge_targets(),
             charge_enabled=charge_enabled,
             control_capabilities=(
-                self._direct_capabilities() if self.is_direct_local else ControlCapabilities()
+                ControlCapabilities.direct_local(
+                    mains_isolated=bool(self.config.get(CONF_GRID_ISOLATION_SWITCH))
+                ) if self.is_direct_local else ControlCapabilities()
             ),
         )
         decision = adaptive_policy(
@@ -1176,32 +1094,15 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             efficiency_summary=self._efficiency_summary(datetime.now(UTC)),
         )
         self._adaptation = decision.as_dict()
-        effective = decision.settings
-        if (self.is_direct_local and self.config.get(CONF_APPLY_VALIDATED_TUNING) is True
-                and self._override_action() is None):
-            source = evidence_scope(self.config, direct=True, time_zone=self.hass.config.time_zone)
-            adjustment = eligible_adjustment(
-                self._tuning_report, source, effective, datetime.now(UTC),
-                enabled=self.runtime.adaptive_enabled, qualified=decision.state == "active",
-            )
-            if adjustment:
-                effective = replace(effective, policy_adjustment=adjustment)
-                self._adaptation["automatic_changes"].append({
-                    "field": "policy_adjustment", "effective": adjustment,
-                    "reason": "Validated on later measured days",
-                })
-                if adjustment == "profit_plus_0.05":
-                    self._adaptation["effective_minimum_profit_dkk_per_kwh"] = .05
-        self._record_adaptation(effective)
-        return effective
+        self._record_adaptation(decision.settings)
+        return decision.settings
 
     def _record_adaptation(self, settings: PlannerSettings) -> None:
         """Persist changed policy evidence, rather than every planning refresh."""
         snapshot = {
             "state": self._adaptation["state"],
             "planning_efficiency_pct": round(settings.round_trip_efficiency * 100, 2),
-            "effective_minimum_profit_dkk_per_kwh": self._adaptation["effective_minimum_profit_dkk_per_kwh"],
-            "policy_adjustment": settings.policy_adjustment,
+            "effective_minimum_profit_dkk_per_kwh": settings.minimum_profit_dkk_per_kwh,
             "forecast_source": self._forecast_planning_source,
             "forecast_uncertainties": {
                 source: round(details["effective_uncertainty_dkk_per_kwh"], 2)
@@ -1564,15 +1465,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             return f"{result}; writes resume automatically when health recovers"
         return result
 
-    async def _restore_low_soc_grid(self) -> bool | None:
-        """Restore only the input relay, before any economic work or grace period."""
-        if (self.runtime.execution_enabled and not self._unloading
-                and self.config.get(CONF_COMMISSIONED)
-                and self.config.get(CONF_GRID_ISOLATION_SWITCH)
-                and self._grid_available() is True):
-            return await self.actuator.async_set_grid_isolation(True)
-        return None
-
     async def _restore_grid_during_pause(self, result: str) -> str:
         """Restore mains independently of unavailable/paused inverter controls."""
         if (
@@ -1665,12 +1557,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self._cancel_price_timer()
         self._sizing_request_key = None
-        if self._tuning_task is not None:
-            self._tuning_task.cancel()
-            try:
-                await self._tuning_task
-            except asyncio.CancelledError:
-                pass
         sizing_task = self._sizing_task
         if sizing_task is not None:
             sizing_task.cancel()
@@ -1708,16 +1594,9 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         prior_rejections = self.runtime.measured_efficiency.recent_rejections
         self.runtime.prune(now)
         local_problem: str | None = None
-        low_soc_restore = None
         local_tcp_recovery_remaining: timedelta | None = None
         if self.local_client is not None:
             retryable_local_problem = False
-            last_soc = self._local_telemetry_validator.last_accepted_soc
-            floor = isolated_discharge_floor(
-                self.runtime.settings["reserve_soc"], self.runtime.settings["target_soc"]
-            )
-            # Leave a second margin if polling stops during discharge.
-            near_floor = last_soc is not None and last_soc <= floor + ISOLATED_HANDOVER_MARGIN_PCT
             try:
                 snapshot = await self.local_client.async_snapshot()
                 rejection = self._local_telemetry_validator.validate(snapshot, now)
@@ -1725,11 +1604,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # A spurious SOC sample can clear on the next independent read.
                     snapshot = await self.local_client.async_snapshot()
                     rejection = self._local_telemetry_validator.validate(snapshot, now)
-                # Do not wait for control reads, price processing or a solver
-                # run. A repeated bad read near the floor also warrants mains,
-                # but never authorize inverter commands from rejected telemetry.
-                if (rejection is None and snapshot.soc <= floor) or (rejection is not None and near_floor):
-                    low_soc_restore = await self._restore_low_soc_grid()
                 if rejection is not None:
                     self._local_snapshot = None
                     local_problem = f"battery local TCP telemetry rejected: {rejection.reason}"
@@ -1749,8 +1623,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 retryable_local_problem = True
                 self._consecutive_local_failures += 1
             if retryable_local_problem:
-                if near_floor and low_soc_restore is None:
-                    low_soc_restore = await self._restore_low_soc_grid()
                 if self._local_tcp_unavailable_since is None:
                     self._local_tcp_unavailable_since = now
                 elapsed = now - self._local_tcp_unavailable_since
@@ -1919,18 +1791,9 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "then on after confirming export has stopped"
             )
 
-        learned_charge, charge_error = capture_evidence(
-            lambda: self._observe_charging(
-                datetime.now(UTC), not problems and not local_tcp_recovering
-                and grid_available is True and not self.runtime.pending_safe, planning_efficiency,
-            )
-        )
-        planning_evidence_error = planning_evidence_error or charge_error
-        planning_evidence_changed = planning_evidence_changed or learned_charge
         state = "BOOTSTRAP"
         reason = "Waiting for valid local telemetry and price intervals"
         command_result = "no command"
-        command_ok = False
         effective_settings: PlannerSettings | None = None
         executable_slot: dict[str, Any] | None = None
         executable_action: Action | None = None
@@ -1982,14 +1845,9 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 f"paused for up to {LOCAL_TCP_RECOVERY_GRACE.seconds // 60} minutes "
                 f"({remaining_seconds} seconds remaining): {local_problem}"
             )
-            # Away from the discharge floor a brief missing read is not
-            # a mode change. Near empty the independent relay takes priority.
+            # A brief missing read is not a mode change. In particular, leave
+            # the mains plug as it is so reconnecting can resume the same slot.
             command_result = "automatic writes paused during local TCP recovery grace period"
-            if low_soc_restore is not None:
-                command_result += (
-                    "; grid input confirmed on" if low_soc_restore
-                    else "; grid input could not be restored"
-                )
         elif soc is not None:
             try:
                 settings = self._settings()
@@ -2029,11 +1887,8 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                             else math.ceil(committed_slot.soc_end),
                         ),
                     )
-                current_discharge_allowed = (
-                    soc > settings.discharge_floor_soc
-                    and settings.control_capabilities.discharge_load_feasible(
-                        settings.discharge_power_w, self._load_power()
-                    )
+                current_discharge_allowed = settings.control_capabilities.discharge_load_feasible(
+                    settings.discharge_power_w, self._load_power()
                 )
                 # Numerical refinements can wait for the next price event;
                 # qualification withdrawal cannot retain an expired policy or
@@ -2055,10 +1910,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # A profile hour may lose its required independent dates
                     # while the selected model remains qualified. Coverage is
                     # an admission boundary; numeric refinements are not.
-                    self._pattern_supported_intervals, settings.policy_adjustment,
-                    # Replan once the handover from discharge to grid is observed.
-                    self.is_direct_local and bool(self.config.get(CONF_GRID_ISOLATION_SWITCH))
-                    and soc < settings.reserve_soc and current_action is Action.BATTERY,
+                    self._pattern_supported_intervals,
                 )
                 economic_key = planning_key(
                     slots, revision=revision, settings=settings,
@@ -2142,7 +1994,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 latest_soc = self._float(CONF_SOC)
                 if (
                     latest_soc is not None
-                    and latest_soc <= settings.discharge_floor_soc < soc
+                    and latest_soc <= settings.reserve_soc < soc
                 ):
                     # Bound HA sensors can report the floor while the worker
                     # runs. Rebuild just this interval from that observation
@@ -2229,7 +2081,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 horizon_end = (
                     self.plan.slots[-1].end if self.plan.slots else day_start
                 )
-                reserve_reached = soc <= effective_settings.discharge_floor_soc
+                reserve_reached = soc <= effective_settings.reserve_soc
                 previous_slot = self.runtime.daily_plan.slot_at(now)
                 reserve_plan_cut = (
                     reserve_reached
@@ -2252,12 +2104,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                             )
                         ),
                         charge_enabled=effective_settings.charge_enabled,
-                        recover_reserve=(
-                            soc < effective_settings.reserve_soc
-                            and self.plan.current_action is Action.CHARGE
-                            and self.is_direct_local and bool(self.config.get(CONF_GRID_ISOLATION_SWITCH))
-                            and self._override_action() is None
-                        ),
                     )
                     self._daily_plan_dirty = True
                 published_slot = self.runtime.daily_plan.slot_at(now)
@@ -2345,9 +2191,8 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                         # slot and a manual battery override immediately.
                         requested_action = Action.GRID
                         reason = (
-                            f"Actual SOC {soc:g}% reached the discharge floor "
-                            f"{effective_settings.discharge_floor_soc:g}% "
-                            f"(reserve {effective_settings.reserve_soc:g}%). Restoring grid"
+                            f"Actual SOC {soc:g}% is at or below reserve "
+                            f"{effective_settings.reserve_soc:g}%; restoring grid"
                         )
                     if requested_action is Action.CHARGE and not effective_settings.charge_enabled:
                         requested_action = Action.GRID
@@ -2398,15 +2243,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             planning_evidence_changed = captured or planning_evidence_changed
             planning_evidence_error = capture_error or planning_evidence_error
 
-        automatic_verified = (
-            self.is_direct_local and command_ok and replay_eligible and state == "ACTIVE"
-        )
-        if not automatic_verified:
-            self.runtime.charge_learning.reset_window()
-        control_watch = self._control_watch.observe(
-            now, self._local_controls,
-            getattr(self.local_client, "verified_controls", None) if automatic_verified else None,
-        )
         decision_key = (state, reason)
         decision_changed = decision_key != self._last_decision_key
         if decision_changed:
@@ -2519,19 +2355,7 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             if flow and self.config.get(CONF_DEVICE_TYPE) != DEVICE_ECOFLOW
             else None
         )
-        runtime_forecast = {"status": "unavailable", "hours": None}
-        try:
-            if load_power is not None:
-                runtime_forecast = forecast_runtime(
-                    now, soc, runtime_settings, self.runtime.scheduled_loads,
-                    lambda start, end: self._forecast_load_wh(start, end, now, load_power),
-                )
-        except Exception:
-            _LOGGER.exception("Could not estimate forecast runtime")
         data = {
-            "charge_calibration": self._charge_calibration if self.is_direct_local else None,
-            "forecast_runtime": runtime_forecast,
-            "competing_control": control_watch if self.is_direct_local else None,
             "system_state": state,
             "healthy": (
                 not problems and not local_tcp_recovering and grid_available is True
@@ -2557,7 +2381,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
                 soc, load_power, runtime_settings
             ),
             "battery_runtime_reserve_soc": runtime_settings.reserve_soc,
-            "discharge_floor_soc": runtime_settings.discharge_floor_soc,
             "grid_flow_power_w": meter_power,
             "grid_import_power_w": grid_import_power,
             "grid_export_power_w": export_w,
@@ -2790,11 +2613,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
         data.update(known_price_opportunity(self._known_price_horizon, runtime_settings))
         data.update(plan_economics(self.plan, runtime_settings))
-        data["policy_tuning"] = {
-            **self._tuning_status(now, data["policy_replay_evidence"]),
-            "applied": runtime_settings.policy_adjustment is not None,
-            "adjustment": runtime_settings.policy_adjustment,
-        }
         data["battery_sizing"] = self._battery_sizing_status(
             local_now, runtime_settings, round_trip_summary,
         )
@@ -2840,34 +2658,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._recovery_reload_reason = None
             self.hass.async_create_task(self._async_reload_for_recovery(reason))
         return data
-
-    def _tuning_status(self, now: datetime, evidence: dict[str, Any]) -> dict[str, Any]:
-        if not self.runtime.adaptive_enabled:
-            return {"status": "disabled", "applied": False}
-        if evidence["actual_count"] < 7 * 18 or not evidence["snapshot_count"]:
-            return {"status": "learning", "required_days": 7, "applied": False}
-        day = now.astimezone(UTC).date().isoformat()
-        if self._tuning_date != day and self._tuning_task is None and not self._unloading:
-            self._tuning_date = day
-            if self._tuning_report.get("status") != "validated":
-                self._tuning_report = {"status": "evaluating", "applied": False}
-            self._tuning_task = self.hass.async_create_task(self._async_tune(day))
-        return dict(self._tuning_report)
-
-    async def _async_tune(self, day: str) -> None:
-        """Only immutable archive pages cross the executor boundary."""
-        try:
-            snapshot = self.runtime.replay_history.as_storage_dict()
-            result = await self.hass.async_add_executor_job(
-                lambda: tune_history(ReplayHistory.from_dict(snapshot))
-            )
-            if not self._unloading and self._tuning_date == day:
-                self._tuning_report = {**result, "evaluated_date_utc": day}
-        except Exception:
-            self._tuning_report = {"status": "unavailable", "applied": False}
-            _LOGGER.exception("Shadow policy comparison failed")
-        finally:
-            self._tuning_task = None
 
     def _battery_sizing_status(
         self, now: datetime, settings: PlannerSettings, efficiency_summary: dict[str, Any],
@@ -3102,7 +2892,6 @@ class Fbp1200Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         return []
 
     async def async_set_manual_mode(self, mode: str) -> None:
-        self._control_watch.expected.clear()
         if self._unloading:
             raise ValueError("House Battery is unloading")
         if not self.local_client:

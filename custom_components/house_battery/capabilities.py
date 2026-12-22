@@ -9,12 +9,6 @@ from typing import Any
 
 DISCHARGE_EXPORT_SAFETY_MARGIN_W = 50.0
 DIRECT_SETPOINT_CEILING_W = 1200.0
-ISOLATED_HANDOVER_MARGIN_PCT = 3
-
-
-def isolated_discharge_floor(reserve: float, target: float) -> float:
-    """Allow for SOC rounding and the time needed to return to mains."""
-    return min(target, reserve + ISOLATED_HANDOVER_MARGIN_PCT)
 
 
 class DeliveryTopology(StrEnum):
@@ -33,8 +27,6 @@ class ControlCapabilities:
     maximum_setpoint_w: float | None = None
     charge_power_semantics: str = "combined_ac_input_budget"
     backup_setpoint_semantics_verified: bool = False
-    ac_input_limit_w: float | None = None
-    charge_curve: tuple[tuple[int, float], ...] = ()
 
     @classmethod
     def direct_local(cls, *, mains_isolated: bool = False) -> ControlCapabilities:
@@ -55,40 +47,6 @@ class ControlCapabilities:
             not isfinite(self.maximum_setpoint_w) or self.maximum_setpoint_w <= 0
         ):
             raise ValueError("Setpoint ceiling must be finite and positive")
-
-        if self.ac_input_limit_w is not None and (
-            not isfinite(self.ac_input_limit_w) or self.ac_input_limit_w <= 0
-        ):
-            raise ValueError("Invalid AC input limit")
-        previous = -1
-        for band, fraction in self.charge_curve:
-            if not previous < band < 100 or not 0 < fraction <= 1:
-                raise ValueError("Invalid charge curve")
-            previous = band
-
-    def charge_available_wh(self, watts: float, hours: float, load_wh: float) -> float:
-        available = watts * hours
-        if self.charge_power_semantics != "charge_only":
-            available -= load_wh
-        if self.ac_input_limit_w is not None:
-            available = min(available, self.ac_input_limit_w * hours - load_wh)
-        return max(0.0, available)
-
-    def tapered_input_wh(
-        self, available_wh: float, stored_wh: float, capacity_wh: float, efficiency: float,
-    ) -> float:
-        """Spend the available time across each SOC band at its own rate."""
-        used = 0.0
-        fraction = 1.0
-        for band, rate in self.charge_curve:
-            to_edge = (capacity_wh * band / 100 - stored_wh) / efficiency - used
-            if to_edge > 0:
-                if to_edge >= available_wh * fraction:
-                    break
-                used += to_edge
-                available_wh -= to_edge / fraction
-            fraction = rate
-        return used + available_wh * fraction
 
     def discharge_setpoint_w(self, requested_w: float, load_w: float | None) -> float:
         """Fail closed when a command cannot stay below a fresh load reading."""
